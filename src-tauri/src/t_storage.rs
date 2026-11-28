@@ -10,27 +10,59 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use uuid::Uuid;
+use std::time::Duration;
 use zip::ZipWriter;
 use zip::read::ZipArchive;
 use zip::write::FileOptions;
 
-use crate::t_config::{self, AppConfig, Library, LibraryState};
+use crate::t_config::{self, AppConfig, LibraryState};
 
 pub mod projections;
+pub mod catalogue;
 
 static DB_MIGRATION_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 
-struct DbMigrationGuard;
+// Both operations claim this flag. Only an actual migration closes the query gate.
+static BACKUP_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 
-impl DbMigrationGuard {
+struct BackupGuard;
+
+impl BackupGuard {
     fn acquire() -> Result<Self, String> {
-        DB_MIGRATION_IN_PROGRESS
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .map_err(|_| "Database storage migration is already in progress.".to_string())?;
+        BACKUP_IN_PROGRESS.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| "A catalogue backup, restore or migration is already in progress.".to_string())?;
         Ok(Self)
     }
+}
+
+impl Drop for BackupGuard {
+    fn drop(&mut self) {
+        BACKUP_IN_PROGRESS.store(false, Ordering::Release);
+    }
+}
+
+pub(crate) struct DbMigrationGuard { _exclusive: BackupGuard }
+
+impl DbMigrationGuard {
+    pub(crate) fn acquire() -> Result<Self, String> {
+        let exclusive = BackupGuard::acquire()?;
+        DB_MIGRATION_IN_PROGRESS.store(true, Ordering::SeqCst);
+        Ok(Self { _exclusive: exclusive })
+    }
+}
+
+#[test]
+fn backup_allows_queries_and_excludes_catalogue_operations() {
+    let backup = BackupGuard::acquire().unwrap();
+    assert!(!is_db_migration_in_progress());
+    assert!(BackupGuard::acquire().is_err());
+    assert!(DbMigrationGuard::acquire().is_err());
+    drop(backup);
+    let migration = DbMigrationGuard::acquire().unwrap();
+    assert!(is_db_migration_in_progress());
+    assert!(BackupGuard::acquire().is_err());
+    drop(migration);
+    assert!(!is_db_migration_in_progress());
 }
 
 impl Drop for DbMigrationGuard {
@@ -83,144 +115,115 @@ pub fn get_library_db_path(library_id: &str) -> Result<String, String> {
 
 /// Get the current library's database file path
 pub fn get_current_db_path() -> Result<String, String> {
+    if let Some(error) = catalogue::startup_error() { return Err(error); }
     if is_db_migration_in_progress() {
         return Err("Database storage migration is in progress.".to_string());
     }
+    t_config::resolved_db_path()
+}
+
+pub(crate) fn resolve_current_db(config: &AppConfig) -> Result<String, String> {
+    if !config.libraries.iter().any(|lib| lib.id == config.current_library_id) {
+        return Err("The existing photo catalogue is not registered.".into());
+    }
+    get_library_db_path_from_config(config, &config.current_library_id)
+}
+
+#[test]
+fn resolve_current_catalogue_rejects_unregistered_id() {
+    let mut config = AppConfig::default();
+    config.current_library_id = "missing".into();
+    assert!(resolve_current_db(&config).is_err());
+}
+
+fn reserve_snapshot(source: &Path, target: &Path) -> Result<rusqlite::Connection, String> {
+    // Keep exclusive access until the configuration points to the verified snapshots.
+    let db = rusqlite::Connection::open_with_flags(source, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+        .map_err(|e| e.to_string())?;
+    db.busy_timeout(Duration::from_secs(5)).map_err(|e| e.to_string())?;
+    db.execute_batch("PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE; COMMIT;").map_err(|e| e.to_string())?;
+    let busy: i64 = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0)).map_err(|e| e.to_string())?;
+    if busy != 0 { return Err("Catalogue checkpoint is busy".into()); }
+    for ext in ["db-wal", "db-shm", "db-journal"] {
+        if target.with_extension(ext).try_exists().map_err(|e| e.to_string())? {
+            return Err(format!("Destination has existing SQLite files: {}", target.display()));
+        }
+    }
+    let file = fs::OpenOptions::new().write(true).create_new(true).open(target)
+        .map_err(|e| format!("Cannot reserve {}: {e}", target.display()))?;
+    let result = (|| {
+        db.execute("VACUUM INTO ?1", [target.to_string_lossy().as_ref()]).map_err(|e| e.to_string())?;
+        let copy = rusqlite::Connection::open_with_flags(target, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|e| e.to_string())?;
+        let integrity: String = copy.query_row("PRAGMA quick_check", [], |r| r.get(0)).map_err(|e| e.to_string())?;
+        if integrity != "ok" { return Err(format!("Snapshot failed integrity check: {integrity}")); }
+        file.sync_all().map_err(|e| e.to_string())
+    })();
+    drop(file);
+    if let Err(error) = result { let _ = fs::remove_file(target); return Err(error); }
+    Ok(db)
+}
+
+pub(crate) fn relocate_storage(dir: Option<&str>) -> Result<String, String> {
+    crate::t_utils::wait_for_folder_sync();
+    crate::t_sqlite::drain_connections()?;
     let config = t_config::load_app_config()?;
-    get_library_db_path_from_config(&config, &config.current_library_id)
+    let current = fs::canonicalize(get_db_storage_dir_from_config(&config)?).map_err(|e| e.to_string())?;
+    let target = match dir { Some(dir) => PathBuf::from(dir), None => t_config::get_libraries_dir()? };
+    fs::create_dir_all(&target).map_err(|e| e.to_string())?;
+    let target = fs::canonicalize(target).map_err(|e| e.to_string())?;
+    let path = target.to_string_lossy().into_owned();
+    let mut copies = Vec::new();
+    let result = (|| {
+        if current != target {
+            for lib in &config.libraries {
+                let name = format!("{}.db", lib.id);
+                let source = current.join(&name);
+                let dest = target.join(&name);
+                if !source.try_exists().map_err(|e| e.to_string())? {
+                    if lib.id == config.current_library_id || dest.try_exists().map_err(|e| e.to_string())? {
+                        return Err(format!("Missing source catalogue: {}", source.display()));
+                    }
+                    continue;
+                }
+                let lock = reserve_snapshot(&source, &dest)?;
+                copies.push((source, dest, lock));
+            }
+        }
+        t_config::update_app_config(|latest| {
+            if !copies.is_empty() && !latest.previous_storage_roots.contains(&current) {
+                latest.previous_storage_roots.push(current.clone());
+            }
+            latest.db_storage_dir = dir.map(|_| path.clone());
+            Ok(())
+        })
+    })();
+    if let Err(error) = result {
+        for (_, dest, _) in copies { let _ = fs::remove_file(dest); }
+        return Err(error);
+    }
+    for (source, _, lock) in copies {
+        drop(lock);
+        let previous = source.with_extension(format!("db.previous-{}", uuid::Uuid::new_v4()));
+        fs::rename(&source, &previous).map_err(|e| format!("Catalogue moved to {path}, but preserving {} failed: {e}", source.display()))?;
+    }
+    Ok(path)
 }
 
-fn checkpoint_db(path: &Path) -> Result<(), String> {
-    if !path.exists() {
-        return Ok(());
-    }
-
-    let conn = rusqlite::Connection::open(path)
-        .map_err(|e| format!("Failed to open database for checkpoint: {}", e))?;
-    conn.busy_timeout(Duration::from_secs(5))
-        .map_err(|e| format!("Failed to set SQLite busy timeout: {}", e))?;
-
-    let run_checkpoint = |mode: &str| -> Result<(), String> {
-        let pragma = format!("PRAGMA wal_checkpoint({})", mode);
-        conn.query_row(&pragma, [], |_| Ok(()))
-            .map_err(|e| format!("Failed to checkpoint database with mode {}: {}", mode, e))
-    };
-
-    if let Err(truncate_err) = run_checkpoint("TRUNCATE") {
-        eprintln!("{}", truncate_err);
-        run_checkpoint("RESTART")?;
-    }
-
-    Ok(())
-}
-
-pub fn change_db_storage_dir(new_dir: &str) -> Result<String, String> {
-    let _migration_guard = DbMigrationGuard::acquire()?;
-    let mut config = t_config::load_app_config()?;
-    let target_dir = PathBuf::from(new_dir);
-
-    fs::create_dir_all(&target_dir)
-        .map_err(|e| format!("Failed to create target database directory: {}", e))?;
-
-    let current_dir = get_db_storage_dir_from_config(&config)?;
-    let current_dir_canon = fs::canonicalize(&current_dir).unwrap_or(current_dir.clone());
-    let target_dir_canon = fs::canonicalize(&target_dir).unwrap_or(target_dir.clone());
-    if current_dir_canon == target_dir_canon {
-        return Ok(target_dir_canon.to_string_lossy().into_owned());
-    }
-
-    for library in &config.libraries {
-        let source_path = PathBuf::from(get_library_db_path_from_config(&config, &library.id)?);
-        let target_path = target_dir.join(format!("{}.db", library.id));
-
-        if !source_path.exists() {
-            continue;
-        }
-
-        checkpoint_db(&source_path)?;
-
-        if target_path.exists() {
-            fs::remove_file(&target_path)
-                .map_err(|e| format!("Failed to replace existing target database: {}", e))?;
-        }
-
-        fs::copy(&source_path, &target_path)
-            .map_err(|e| format!("Failed to migrate database '{}': {}", library.name, e))?;
-    }
-
-    config.db_storage_dir = Some(target_dir_canon.to_string_lossy().into_owned());
-    t_config::save_app_config(&config)?;
-
-    for library in &config.libraries {
-        let source_path = PathBuf::from(current_dir.join(format!("{}.db", library.id)));
-        if source_path.exists() {
-            let _ = fs::remove_file(&source_path);
-        }
-        let wal_path = current_dir.join(format!("{}.db-wal", library.id));
-        if wal_path.exists() {
-            let _ = fs::remove_file(&wal_path);
-        }
-        let shm_path = current_dir.join(format!("{}.db-shm", library.id));
-        if shm_path.exists() {
-            let _ = fs::remove_file(&shm_path);
-        }
-    }
-
-    Ok(target_dir_canon.to_string_lossy().into_owned())
-}
-
-pub fn reset_db_storage_dir() -> Result<String, String> {
-    let _migration_guard = DbMigrationGuard::acquire()?;
-    let mut config = t_config::load_app_config()?;
-    let target_dir = t_config::get_libraries_dir()?;
-    let current_dir = get_db_storage_dir_from_config(&config)?;
-    let current_dir_canon = fs::canonicalize(&current_dir).unwrap_or(current_dir.clone());
-    let target_dir_canon = fs::canonicalize(&target_dir).unwrap_or(target_dir.clone());
-
-    if current_dir_canon == target_dir_canon {
-        config.db_storage_dir = None;
-        t_config::save_app_config(&config)?;
-        return Ok(target_dir_canon.to_string_lossy().into_owned());
-    }
-
-    for library in &config.libraries {
-        let source_path = PathBuf::from(get_library_db_path_from_config(&config, &library.id)?);
-        let target_path = target_dir.join(format!("{}.db", library.id));
-
-        if !source_path.exists() {
-            continue;
-        }
-
-        checkpoint_db(&source_path)?;
-
-        if target_path.exists() {
-            fs::remove_file(&target_path)
-                .map_err(|e| format!("Failed to replace existing target database: {}", e))?;
-        }
-
-        fs::copy(&source_path, &target_path)
-            .map_err(|e| format!("Failed to migrate database '{}': {}", library.name, e))?;
-    }
-
-    config.db_storage_dir = None;
-    t_config::save_app_config(&config)?;
-
-    for library in &config.libraries {
-        let source_path = PathBuf::from(current_dir.join(format!("{}.db", library.id)));
-        if source_path.exists() {
-            let _ = fs::remove_file(&source_path);
-        }
-        let wal_path = current_dir.join(format!("{}.db-wal", library.id));
-        if wal_path.exists() {
-            let _ = fs::remove_file(&wal_path);
-        }
-        let shm_path = current_dir.join(format!("{}.db-shm", library.id));
-        if shm_path.exists() {
-            let _ = fs::remove_file(&shm_path);
-        }
-    }
-
-    Ok(target_dir_canon.to_string_lossy().into_owned())
+#[test]
+fn migration_snapshot_preserves_wal_and_refuses_existing_target() {
+    let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    fs::create_dir(&dir).unwrap();
+    let source = dir.join("source.db");
+    let dest = dir.join("dest.db");
+    let db = rusqlite::Connection::open(&source).unwrap();
+    db.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE photos(id); INSERT INTO photos VALUES(7)").unwrap();
+    drop(db);
+    drop(reserve_snapshot(&source, &dest).unwrap());
+    assert!(reserve_snapshot(&source, &dest).is_err());
+    let copy = rusqlite::Connection::open(&dest).unwrap();
+    assert_eq!(copy.query_row("SELECT id FROM photos", [], |r| r.get::<_, i64>(0)).unwrap(), 7);
+    drop(copy);
+    fs::remove_dir_all(dir).unwrap();
 }
 
 // ============================================================================
@@ -258,25 +261,11 @@ pub struct BackupMetaData {
     pub libraries: Vec<BackupMetaLibrary>,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RestoreSelection {
-    pub library_name: String,
-    pub should_rename: bool,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RestoreResult {
-    pub restored_count: usize,
-    pub restored_names: Vec<String>,
-}
-
 pub fn get_db_storage_info() -> Result<Vec<DbStorageInfo>, String> {
     let config = t_config::load_app_config()?;
 
     let mut results = Vec::new();
-    for lib in &config.libraries {
+    for lib in config.libraries.iter().filter(|l| l.id == config.current_library_id) {
         let db_path = get_library_db_path_from_config(&config, &lib.id)?;
         let db_file_size = {
             let p = Path::new(&db_path);
@@ -295,109 +284,6 @@ pub fn get_db_storage_info() -> Result<Vec<DbStorageInfo>, String> {
     }
 
     Ok(results)
-}
-
-pub fn backup_databases(library_ids: &[String], dest_path: &str) -> Result<BackupResult, String> {
-    let _migration_guard = DbMigrationGuard::acquire()?;
-    let config = t_config::load_app_config()?;
-
-    let selected: Vec<&Library> = library_ids
-        .iter()
-        .filter_map(|id| config.libraries.iter().find(|l| l.id == *id))
-        .collect();
-
-    if selected.is_empty() {
-        return Err("No libraries selected for backup.".to_string());
-    }
-
-    for lib in &selected {
-        let db_path = get_library_db_path_from_config(&config, &lib.id)?;
-        checkpoint_db(Path::new(&db_path))?;
-    }
-
-    let file =
-        fs::File::create(dest_path).map_err(|e| format!("Failed to create backup file: {}", e))?;
-    let mut zip = ZipWriter::new(file);
-
-    let backup_info = serde_json::json!({
-        "createdAt": SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0),
-        "libraries": selected.iter().map(|lib| {
-            let db_path = get_library_db_path_from_config(&config, &lib.id).ok();
-            let size = db_path.as_ref()
-                .and_then(|p| fs::metadata(p).ok())
-                .map(|m| m.len() as i64)
-                .unwrap_or(0);
-            serde_json::json!({ "name": lib.name, "dbSize": size })
-        }).collect::<Vec<_>>()
-    });
-
-    let info_json = serde_json::to_string_pretty(&backup_info)
-        .map_err(|e| format!("Failed to serialize backup info: {}", e))?;
-
-    let options =
-        FileOptions::<'_, ()>::default().compression_method(zip::CompressionMethod::Deflated);
-    zip.start_file("backup-info.json", options)
-        .map_err(|e| format!("Failed to write backup-info.json to zip: {}", e))?;
-    zip.write_all(info_json.as_bytes())
-        .map_err(|e| format!("Failed to write backup-info.json content: {}", e))?;
-
-    let app_config_path = t_config::get_config_file_path()?;
-    if app_config_path.exists() {
-        let mut config_content = String::new();
-        fs::File::open(&app_config_path)
-            .map_err(|e| format!("Failed to read config file: {}", e))?
-            .read_to_string(&mut config_content)
-            .map_err(|e| format!("Failed to read config file: {}", e))?;
-
-        let options =
-            FileOptions::<'_, ()>::default().compression_method(zip::CompressionMethod::Deflated);
-        zip.start_file("app-config.json", options)
-            .map_err(|e| format!("Failed to write app-config.json to zip: {}", e))?;
-        zip.write_all(config_content.as_bytes())
-            .map_err(|e| format!("Failed to write app-config.json content: {}", e))?;
-    }
-
-    let mut library_names = Vec::new();
-    for lib in &selected {
-        let db_path = get_library_db_path_from_config(&config, &lib.id)?;
-        let path = Path::new(&db_path);
-        if !path.exists() {
-            continue;
-        }
-
-        let mut db_content = Vec::new();
-        fs::File::open(path)
-            .map_err(|e| format!("Failed to read database '{}': {}", lib.name, e))?
-            .read_to_end(&mut db_content)
-            .map_err(|e| format!("Failed to read database '{}': {}", lib.name, e))?;
-
-        let safe_name = sanitize_filename(&lib.name);
-        let zip_path = format!("{}.db", safe_name);
-
-        let options =
-            FileOptions::<'_, ()>::default().compression_method(zip::CompressionMethod::Deflated);
-        zip.start_file(&zip_path, options)
-            .map_err(|e| format!("Failed to write {} to zip: {}", zip_path, e))?;
-        zip.write_all(&db_content)
-            .map_err(|e| format!("Failed to write {} content: {}", zip_path, e))?;
-
-        library_names.push(lib.name.clone());
-    }
-
-    let file = zip
-        .finish()
-        .map_err(|e| format!("Failed to finalize backup zip: {}", e))?;
-    let final_size = file.metadata().map(|m| m.len() as i64).unwrap_or(0);
-
-    Ok(BackupResult {
-        file_path: dest_path.to_string(),
-        file_size: final_size,
-        library_count: library_names.len(),
-        library_names,
-    })
 }
 
 pub fn parse_backup_file(path: &str) -> Result<BackupMetaData, String> {
@@ -422,87 +308,6 @@ pub fn parse_backup_file(path: &str) -> Result<BackupMetaData, String> {
     Ok(info)
 }
 
-pub fn restore_databases(
-    backup_path: &str,
-    selections: &[RestoreSelection],
-) -> Result<RestoreResult, String> {
-    let _migration_guard = DbMigrationGuard::acquire()?;
-    let mut config = t_config::load_app_config()?;
-
-    let file =
-        fs::File::open(backup_path).map_err(|e| format!("Failed to open backup file: {}", e))?;
-    let mut archive =
-        ZipArchive::new(file).map_err(|e| format!("Failed to read backup zip: {}", e))?;
-
-    let mut db_entries: std::collections::HashMap<String, Vec<u8>> =
-        std::collections::HashMap::new();
-    for i in 0..archive.len() {
-        let mut entry = archive
-            .by_index(i)
-            .map_err(|e| format!("Failed to read zip entry: {}", e))?;
-        let entry_name = entry.name().to_string();
-        if !entry_name.ends_with(".db") {
-            continue;
-        }
-        let lib_name = entry_name.trim_end_matches(".db").to_string();
-        let mut content = Vec::new();
-        entry
-            .read_to_end(&mut content)
-            .map_err(|e| format!("Failed to read zip entry '{}': {}", entry_name, e))?;
-        db_entries.insert(lib_name, content);
-    }
-
-    let mut restored_names = Vec::new();
-    let mut existing_names: std::collections::HashSet<String> =
-        config.libraries.iter().map(|l| l.name.clone()).collect();
-
-    for selection in selections {
-        let zip_lib_name = sanitize_filename(&selection.library_name);
-        let Some(db_content) = db_entries.remove(&zip_lib_name) else {
-            continue;
-        };
-
-        let final_lib_name = if selection.should_rename {
-            resolve_unique_name(&selection.library_name, &existing_names)
-        } else {
-            selection.library_name.clone()
-        };
-
-        let lib_id = Uuid::new_v4().to_string();
-        let now = chrono::Utc::now().timestamp();
-        let new_lib = Library {
-            id: lib_id.clone(),
-            name: final_lib_name.clone(),
-            created_at: now,
-            state: LibraryState::default(),
-            hidden: false,
-        };
-
-        let db_path = get_library_db_path_from_config(&config, &lib_id)?;
-        let db_path_obj = Path::new(&db_path);
-        if let Some(parent) = db_path_obj.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("Failed to create directory for library: {}", e))?;
-        }
-        fs::write(db_path_obj, &db_content).map_err(|e| {
-            format!(
-                "Failed to write database file for '{}': {}",
-                final_lib_name, e
-            )
-        })?;
-
-        config.libraries.push(new_lib);
-        existing_names.insert(final_lib_name.clone());
-        restored_names.push(final_lib_name);
-    }
-
-    t_config::save_app_config(&config)?;
-    Ok(RestoreResult {
-        restored_count: restored_names.len(),
-        restored_names,
-    })
-}
-
 fn sanitize_filename(name: &str) -> String {
     name.chars()
         .map(|c| {
@@ -515,17 +320,4 @@ fn sanitize_filename(name: &str) -> String {
         .collect::<String>()
         .trim()
         .to_string()
-}
-
-fn resolve_unique_name(name: &str, existing: &std::collections::HashSet<String>) -> String {
-    if !existing.contains(name) {
-        return name.to_string();
-    }
-    for i in 1..=999 {
-        let candidate = format!("{} ({})", name, i);
-        if !existing.contains(&candidate) {
-            return candidate;
-        }
-    }
-    format!("{} ({})", name, rand::random::<u16>())
 }

@@ -195,7 +195,7 @@ function handleSearch(tokens: SearchToken[]) {
   }
   const labels: Record<string, string> = { person: 'Person', object: 'Object', scene: 'Scene', tag: 'Tag', text: 'Text (OCR)' };
   const query = tokens.map(token => token.type === 'raw'
-    ? token.value : `${labels[token.type] || token.type}: ${token.value}`).join(' · ');
+    ? token.value : token.type === 'scope' ? `Match: ${labels[token.value] || token.value}` : `${labels[token.type] || token.type}: ${token.value}`).join(' · ');
   const history = libConfig.search.searchHistory as any[];
   
   // Find existing index considering both string and object formats

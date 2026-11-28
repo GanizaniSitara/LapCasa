@@ -12,7 +12,7 @@ import tailwind from '@tailwindcss/postcss';
 
 const source = fs.readFileSync(new URL('../src/views/Settings.vue', import.meta.url), 'utf8');
 const filter = ts.transpile(source.slice(source.indexOf('function filterSettings()'), source.indexOf('onUpdated(filterSettings)')), { target: ts.ScriptTarget.ES2022 });
-const lifecycle = ts.transpile(source.slice(source.indexOf('onUpdated(filterSettings)'),source.indexOf('const showManageLibraries')), {target:ts.ScriptTarget.ES2022});
+const lifecycle = ts.transpile(source.slice(source.indexOf('onUpdated(filterSettings)'),source.indexOf('const appWindow =')), {target:ts.ScriptTarget.ES2022});
 const styles = parse(source).descriptor.styles.map(style => compileStyle({source:style.content,id:'data-v-test',scoped:style.scoped}).code).join('\n');
 function runBrowser(script, extraEnv = {}) {
   assert.ok(process.env.LAPCASA_TEST_PYTHON,'Set LAPCASA_TEST_PYTHON to the provisioned test interpreter (tests/README.md)');

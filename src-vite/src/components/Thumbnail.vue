@@ -1,14 +1,11 @@
 <template>
   <div
     :class="[
-      'border-2 flex flex-col items-center cursor-pointer group',
-      isActive || isSelected ? 'rounded-lg' : thumbnailCornerClass,
+      'border-2 border-transparent flex flex-col items-center cursor-pointer group',
+      isActive || isSelected ? 'rounded-none' : thumbnailCornerClass,
       'transition-none',
       filmstrip || config.settings.grid.style === 0 ? 'p-1 w-fit h-fit' : 'w-full h-full',
-      isActive || isSelected
-        ? (isContentActive ? 'border-primary' : 'border-primary/50')
-        : 'border-transparent',
-      config.settings.grid.style === 0 && isSelected ? 'bg-base-100 hover:bg-base-100' : 'hover:bg-base-100/30 hover:text-base-content ',
+      'hover:bg-base-100/30 hover:text-base-content',
     ]"
     :data-selected="isSelected ? 'true' : undefined"
     :data-file-id="file.id"
@@ -21,7 +18,7 @@
       ref="containerRef"
       data-thumbnail-container
       :class="[
-        thumbnailCornerClass,
+        isActive || isSelected ? 'rounded-none' : thumbnailCornerClass,
         'relative isolate flex items-center justify-center overflow-hidden',
         // Whole-picture mode (Picasa): no filler around the fitted picture, while it
         // loads the placeholder icon still shows.
@@ -91,6 +88,12 @@
         @playing="isVideoPreviewReady = true"
         @error="stopMediaPreview"
       ></video>
+      <div
+        v-if="isActive || isSelected"
+        data-photo-selection-frame
+        class="pointer-events-none absolute z-20 border-2 border-[#009eff] rounded-none shadow-[inset_0_0_0_1px_white]"
+        :style="selectionFrameStyle"
+      ></div>
       <img
         v-if="showAnimatedImagePreview"
         :src="animatedImagePreviewSrc"
@@ -280,16 +283,16 @@
       <span 
         v-if="config.settings.grid.labelPrimary > 0"
         class="w-full text-sm text-center whitespace-pre text-nowrap text-ellipsis overflow-hidden"
-        :title="getGridLabelTooltip(file, config.settings.grid.labelPrimary)"
+        :title="file.search_match_label ? `${getGridLabelTooltip(file, config.settings.grid.labelPrimary)}\n${file.search_match_label}` : getGridLabelTooltip(file, config.settings.grid.labelPrimary)"
       >
         {{ getGridLabelText(file, config.settings.grid.labelPrimary) }}
       </span>
       <span 
         v-if="config.settings.grid.labelSecondary > 0"
         class="w-full text-xs text-center whitespace-pre text-nowrap text-ellipsis overflow-hidden"
-        :title="getGridLabelTooltip(file, config.settings.grid.labelSecondary)"
+        :title="file.search_match_label ? `${file.search_match_label}\n${getGridLabelTooltip(file, config.settings.grid.labelSecondary)}` : getGridLabelTooltip(file, config.settings.grid.labelSecondary)"
       >
-        {{ getGridLabelText(file, config.settings.grid.labelSecondary) }}
+        {{ file.search_match_label || getGridLabelText(file, config.settings.grid.labelSecondary) }}
       </span>
     </div>
 
@@ -517,13 +520,19 @@ function paintPreparedImage(element: any) {
 }
 const thumbnailAspect = ref(0);
 let thumbnailRetryCount = 0;
+let thumbnailRetryTimer: ReturnType<typeof setTimeout> | undefined;
+
+function cancelThumbnailRetry() {
+  clearTimeout(thumbnailRetryTimer);
+  thumbnailRetryTimer = undefined;
+}
 
 watch(
   () => [props.file?.id, props.file?.thumbnail, props.file?.edits],
   ([id, src], oldVals) => {
     const editsChanged = oldVals && oldVals[2] !== undefined && oldVals[2] !== props.file?.edits;
     if (editsChanged && props.file?.id) {
-      thumbnailSrc.value = getThumbUrl(props.file.id, true, config.settings.thumbnailSize, Number(props.file.modified_at || 0), props.file.edits);
+      thumbnailSrc.value = getThumbUrl(props.file.id, false, config.settings.thumbnailSize, Number(props.file.modified_at || 0), props.file.edits);
     } else if (props.querySource === 'search') {
       thumbnailSrc.value = searchThumbnailSource(props.file, config.settings.thumbnailSize);
     } else if (imageEditState(props.file.edits).revision && id) {
@@ -535,6 +544,7 @@ watch(
     } else {
       thumbnailSrc.value = '';
     }
+    cancelThumbnailRetry();
     thumbnailRetryCount = 0;
   },
   { immediate: true },
@@ -548,13 +558,14 @@ watch(() => faceSrc.value || thumbnailSrc.value, (source) => {
 }, { immediate: true, flush: 'sync' });
 
 function handleThumbnailLoad(event: Event) {
+  cancelThumbnailRetry();
   const image = event.target as HTMLImageElement;
   thumbnailAspect.value = image.naturalWidth / image.naturalHeight;
   isThumbnailLoaded.value = true;
   if (props.querySource === 'search') rememberSearchThumbnail(faceSrc.value || thumbnailSrc.value, image);
 }
 
-async function retryThumbnail() {
+function retryThumbnail(event: Event) {
   if (faceSrc.value) {
     faceThumbnailFailed.value = true;
     isThumbnailLoaded.value = false;
@@ -566,12 +577,15 @@ async function retryThumbnail() {
     || thumbnailSrc.value.startsWith('lap://localhost')
     || thumbnailSrc.value.startsWith('http://lap.localhost')
     || thumbnailSrc.value.startsWith('https://lap.localhost');
-  if (thumbnailRetryCount > 1 || !isThumbnailProtocol) {
-    return;
-  }
-  thumbnailRetryCount++;
+  if (thumbnailRetryCount >= 2 || thumbnailRetryTimer !== undefined || !isThumbnailProtocol) return;
+  const image = event.currentTarget as HTMLImageElement;
+  const source = thumbnailSrc.value;
+  const delay = 250 * 2 ** thumbnailRetryCount++;
   isThumbnailLoaded.value = false;
-  thumbnailSrc.value = getThumbUrl(props.file.id, true, config.settings.thumbnailSize, Number(props.file.modified_at || 0), props.file.edits);
+  thumbnailRetryTimer = setTimeout(() => {
+    thumbnailRetryTimer = undefined;
+    if (image.isConnected && !faceSrc.value && thumbnailSrc.value === source) image.src = source;
+  }, delay);
 }
 
 // Robust ResizeObserver setup using watch to handle v-if
@@ -592,6 +606,7 @@ watch(containerRef, (el) => {
 });
 
 onBeforeUnmount(() => {
+  cancelThumbnailRetry();
   if (confirmedFeedbackTimer) clearTimeout(confirmedFeedbackTimer);
   if (resizeObserver) {
     resizeObserver.disconnect();
@@ -824,6 +839,19 @@ const fitWholeStyle = computed((): CSSProperties => {
     maxHeight: String(layoutStyle.value.height),
     opacity: hiddenOpacity.value,
   };
+});
+
+const selectionFrameStyle = computed((): CSSProperties => {
+  let width = containerWidth.value;
+  let height = containerHeight.value;
+  if (isFitWhole.value && thumbnailAspect.value > 0) {
+    const aspect = props.file.rotate && props.file.rotate % 180 !== 0
+      ? 1 / thumbnailAspect.value : thumbnailAspect.value;
+    width = Math.min(width, height * aspect);
+    height = width / aspect;
+  }
+  return { width: width > 0 ? `${width}px` : '100%', height: height > 0 ? `${height}px` : '100%',
+    left: '50%', top: '50%', transform: 'translate(-50%, -50%)' };
 });
 
 const previewMediaStyle = computed((): CSSProperties => {

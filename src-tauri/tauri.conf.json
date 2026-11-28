@@ -1,6 +1,6 @@
 {
   "productName": "LapCasa",
-  "version": "0.5.0-beta.1",
+  "version": "0.5.0-beta.3",
   "identifier": "com.lapcasa.dev",
   "build": {
     "beforeBuildCommand": "pnpm --dir ../src-vite build",
@@ -12,6 +12,20 @@
     "withGlobalTauri": true,
     "macOSPrivateApi": true,
     "windows": [
+      {
+        "label": "startup",
+        "title": "LapCasa — starting",
+        "url": "startup.html",
+        "width": 360,
+        "height": 180,
+        "center": true,
+        "resizable": false,
+        "maximizable": false,
+        "minimizable": false,
+        "decorations": false,
+        "visible": true,
+        "dragDropEnabled": false
+      },
       {
         "label": "main",
         "title": "LapCasa",
@@ -26,24 +40,25 @@
       }
     ],
     "security": {
+      "csp": {
+        "default-src": "'self'",
+        "script-src": "'self'",
+        "style-src": "'self' 'unsafe-inline'",
+        "img-src": "'self' asset: thumb: lap: preview: http://asset.localhost http://thumb.localhost http://lap.localhost http://preview.localhost data: blob: https://tile.openstreetmap.org https://server.arcgisonline.com https://*.tianditu.gov.cn",
+        "media-src": "'self' asset: lap: http://asset.localhost http://lap.localhost blob: http://127.0.0.1:*",
+        "connect-src": "'self' ipc: http://ipc.localhost asset: thumb: lap: preview: http://asset.localhost http://thumb.localhost http://lap.localhost http://preview.localhost",
+        "worker-src": "'self' blob:",
+        "object-src": "'none'",
+        "base-uri": "'none'",
+        "frame-src": "'none'",
+        "form-action": "'none'"
+      },
       "capabilities": [
         "default"
       ],
       "assetProtocol": {
         "enable": true,
-        "scope": [
-          "$HOME/**",
-          "$PICTURES/**",
-          "$VIDEOS/**",
-          "$DOCUMENT/**",
-          "$DESKTOP/**",
-          "$DOWNLOAD/**",
-          "$APPCACHE/**",
-          "/Volumes/**",
-          "/media/**",
-          "/mnt/**",
-          "/run/media/**"
-        ]
+        "scope": ["$APPCACHE/**"]
       }
     }
   },
@@ -57,8 +72,7 @@
       "icons/icon.icns"
     ],
     "resources": {
-      "../importers/picasa/picasa_import/": "picasa-import/picasa_import/",
-      "resources/ffmpeg/*": "ffmpeg"
+      "../importers/picasa/picasa_import/": "picasa-import/picasa_import/"
     }
   }
 }

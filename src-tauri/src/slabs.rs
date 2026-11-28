@@ -6,6 +6,9 @@ use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// Magic header value for Picasa-compatible thumbnail caches (1.60f in LE).
+const CHECKSUMMED: u16 = 1 << 15;
+
+/// Magic header value for Picasa-compatible thumbnail caches (1.60f in LE).
 pub const PICASA_MAGIC: u32 = 0x3fcccccd;
 pub const INDEX_HEADER_SIZE: usize = 20;
 pub const CONTAINER_HEADER_SIZE: usize = 4;
@@ -22,7 +25,7 @@ pub const MAX_CONTAINERS: usize = 256;
 /// - `file_index`: target container file number (0 for thumbs_0.db, 1 for thumbs_1.db, etc.)
 /// - `version`: orientation algorithm version (honoured on get, rejects stale algorithms)
 /// - `offset`: byte offset within container file
-/// - `size`: length of thumbnail JPEG blob in bytes (0 if absent)
+/// - `size`: stored payload length, including any checksum trailer (0 if absent)
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct ThumbIndexEntry {
@@ -331,12 +334,19 @@ impl SlabCache {
         let index = SlabIndexTable::new();
 
         let index_path = base_dir.join("thumbs_index.db");
-        let mut index_file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
+        let mut index_options = OpenOptions::new();
+        index_options.read(true).write(true).create(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // Readers remain allowed; a second writer must not reuse our append offset.
+            index_options.share_mode(0x00000001); // FILE_SHARE_READ
+        }
+        let mut index_file = index_options
             .open(&index_path)
             .map_err(|e| format!("Failed to open {}: {}", index_path.display(), e))?;
+        #[cfg(not(windows))]
+        index_file.try_lock().map_err(|e| format!("Thumbnail cache already has a writer: {}", e))?;
 
         let index_len = index_file.metadata().map_err(|e| e.to_string())?.len();
         let mut max_file_id = 0u32;
@@ -378,8 +388,8 @@ impl SlabCache {
             index_file.seek(SeekFrom::Start(INDEX_HEADER_SIZE as u64)).map_err(|e| e.to_string())?;
             index_file.read_exact(&mut raw_buf).map_err(|e| e.to_string())?;
 
-            // Inspect each referenced container once. Reject truncated indexed payloads
-            // before opening the append writer, leaving rejected cache files unchanged.
+            // Repair torn entries before appending so later bytes cannot resurrect them.
+            let mut torn_entries = Vec::new();
             let mut container_lengths = std::collections::BTreeMap::new();
             for i in 0..total_records {
                 let offset = i * ENTRY_SIZE;
@@ -397,8 +407,8 @@ impl SlabCache {
                         }
                     };
                     if u64::from(entry.offset) + u64::from(entry.size) > container_len {
-                        return Err(format!("Thumbnail record {} extends beyond container {}",
-                            i, entry.file_index));
+                        torn_entries.push(i);
+                        continue;
                     }
                     let file_id = i as u32;
                     index.set(file_id, entry)?;
@@ -406,6 +416,16 @@ impl SlabCache {
                         max_file_id = file_id;
                     }
                 }
+            }
+            let complete_len = INDEX_HEADER_SIZE as u64 + (total_records * ENTRY_SIZE) as u64;
+            if !torn_entries.is_empty() || index_len != complete_len {
+                for slot in torn_entries {
+                    index_file.seek(SeekFrom::Start((INDEX_HEADER_SIZE + slot * ENTRY_SIZE) as u64))
+                        .map_err(|e| e.to_string())?;
+                    index_file.write_all(&[0; ENTRY_SIZE]).map_err(|e| e.to_string())?;
+                }
+                index_file.set_len(complete_len).map_err(|e| e.to_string())?;
+                index_file.sync_all().map_err(|e| e.to_string())?;
             }
             if recorded_count > max_file_id {
                 max_file_id = recorded_count;
@@ -471,14 +491,11 @@ impl SlabCache {
         if entry.size == 0 {
             return None;
         }
-        if entry.version != crate::t_image::ORIENTATION_ALGORITHM_VERSION as u16 {
+        if entry.version != (CHECKSUMMED | crate::t_image::ORIENTATION_ALGORITHM_VERSION as u16) {
             return None;
         }
 
-        let file = self.get_container_file(entry.file_index as u32).ok()?;
-        let mut buf = vec![0u8; entry.size as usize];
-        file_read_exact_at(&file, &mut buf, entry.offset as u64).ok()?;
-        Some(buf)
+        self.read_payload(entry)
     }
 
     /// Read raw thumbnail bytes for `file_id` without orientation version verification.
@@ -491,9 +508,19 @@ impl SlabCache {
             return None;
         }
 
+        self.read_payload(entry)
+    }
+
+    fn read_payload(&self, entry: ThumbIndexEntry) -> Option<Vec<u8>> {
         let file = self.get_container_file(entry.file_index as u32).ok()?;
         let mut buf = vec![0u8; entry.size as usize];
         file_read_exact_at(&file, &mut buf, entry.offset as u64).ok()?;
+        if entry.version & CHECKSUMMED != 0 {
+            let end = buf.len().checked_sub(4)?;
+            let crc = u32::from_le_bytes(buf[end..].try_into().ok()?);
+            buf.truncate(end);
+            if crc32fast::hash(&buf) != crc { return None; }
+        }
         Some(buf)
     }
 
@@ -502,7 +529,7 @@ impl SlabCache {
         if file_id <= 0 {
             return None;
         }
-        self.index.get(file_id as u32).map(|e| e.version)
+        self.index.get(file_id as u32).map(|e| e.version & !CHECKSUMMED)
     }
 
     /// Check if thumbnail for `file_id` is present in the slab cache.
@@ -511,7 +538,7 @@ impl SlabCache {
         if file_id <= 0 {
             return false;
         }
-        self.index.get(file_id as u32).is_some_and(|e| e.size > 0 && e.version == crate::t_image::ORIENTATION_ALGORITHM_VERSION as u16)
+        self.index.get(file_id as u32).is_some_and(|e| e.size > 0 && e.version == (CHECKSUMMED | crate::t_image::ORIENTATION_ALGORITHM_VERSION as u16))
     }
 
     /// Retrieve the raw index entry for `file_id`.
@@ -543,7 +570,7 @@ impl SlabCache {
         let mut w = self.writer.lock().map_err(|e| e.to_string())?;
 
         // Check if append would exceed shard limit
-        let payload_len = data.len() as u64;
+        let payload_len = data.len() as u64 + 4;
         if w.active_container_offset + payload_len > self.shard_limit {
             // Rollover to next shard
             let next_shard = w.active_shard + 1;
@@ -577,17 +604,19 @@ impl SlabCache {
 
         let shard = w.active_shard as u16;
         let offset = w.active_container_offset as u32;
-        let size = data.len() as u32;
+        let size = u32::try_from(payload_len).map_err(|_| "Thumbnail too large")?;
 
         // 1. Append payload to container file
         w.active_container_file
             .seek(SeekFrom::Start(offset as u64))
             .map_err(|e| e.to_string())?;
         w.active_container_file.write_all(data).map_err(|e| e.to_string())?;
+        w.active_container_file.write_all(&crc32fast::hash(data).to_le_bytes()).map_err(|e| e.to_string())?;
+        w.active_container_file.sync_data().map_err(|e| e.to_string())?;
         w.active_container_offset += payload_len;
 
         // 2. Persist record to index file
-        let entry = ThumbIndexEntry::new(shard, version, offset, size);
+        let entry = ThumbIndexEntry::new(shard, version | CHECKSUMMED, offset, size);
         let file_pos = INDEX_HEADER_SIZE as u64 + (file_id as u64) * ENTRY_SIZE as u64;
         w.index_file
             .seek(SeekFrom::Start(file_pos))
@@ -704,7 +733,7 @@ impl SlabCache {
 
         use redb::ReadableTable;
         let mut count = 0;
-        let mut w = self.writer.lock().map_err(|e| e.to_string())?;
+
 
         for item in table.iter().map_err(|e| e.to_string())? {
             let (key, value) = item.map_err(|e| e.to_string())?;
@@ -719,74 +748,10 @@ impl SlabCache {
                 .map(|v| v.value() as u16)
                 .unwrap_or(0);
 
-            let payload_len = data.len() as u64;
-            if w.active_container_offset + payload_len > self.shard_limit {
-                let next_shard = w.active_shard + 1;
-                if next_shard as usize >= MAX_CONTAINERS {
-                    return Err("Maximum container shards reached".to_string());
-                }
-                let next_path = self.base_dir.join(format!("thumbs_{}.db", next_shard));
-                let mut next_file = OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .create(true)
-                    .open(&next_path)
-                    .map_err(|e| format!("Failed to create {}: {}", next_path.display(), e))?;
-
-                next_file
-                    .write_all(&PICASA_MAGIC.to_le_bytes())
-                    .map_err(|e| e.to_string())?;
-                next_file.flush().map_err(|e| e.to_string())?;
-
-                w.active_shard = next_shard;
-                w.active_container_file = next_file;
-                w.active_container_offset = CONTAINER_HEADER_SIZE as u64;
-
-                let read_handle = OpenOptions::new()
-                    .read(true)
-                    .open(&next_path)
-                    .map_err(|e| e.to_string())?;
-                self.containers[next_shard as usize].get_or_init(|| Arc::new(read_handle));
-            }
-
-            let shard = w.active_shard as u16;
-            let offset = w.active_container_offset as u32;
-            let size = data.len() as u32;
-
-            w.active_container_file
-                .seek(SeekFrom::Start(offset as u64))
-                .map_err(|e| e.to_string())?;
-            w.active_container_file.write_all(data).map_err(|e| e.to_string())?;
-            w.active_container_offset += payload_len;
-
-            let entry = ThumbIndexEntry::new(shard, version, offset, size);
-            let file_pos = INDEX_HEADER_SIZE as u64 + (file_id as u64) * ENTRY_SIZE as u64;
-            w.index_file
-                .seek(SeekFrom::Start(file_pos))
-                .map_err(|e| e.to_string())?;
-            w.index_file.write_all(&entry.to_bytes()).map_err(|e| e.to_string())?;
-
-            let id_u32 = file_id as u32;
-            if id_u32 > w.max_file_id {
-                w.max_file_id = id_u32;
-            }
-
-            self.index.set(id_u32, entry)?;
+            self.put_with_version(file_id, data, version)?;
             count += 1;
         }
-
-        let max_id = w.max_file_id;
-        w.index_file
-            .seek(SeekFrom::Start(8))
-            .map_err(|e| e.to_string())?;
-        w.index_file
-            .write_all(&max_id.to_le_bytes())
-            .map_err(|e| e.to_string())?;
-
-        w.active_container_file.flush().map_err(|e| e.to_string())?;
-        w.index_file.flush().map_err(|e| e.to_string())?;
-
-        drop(w);
+        self.flush()?;
         Ok(count)
     }
 }
@@ -844,6 +809,21 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn same_length_corruption_is_a_miss() {
+        let dir = isolated_dir("checksum_miss");
+        let cache = SlabCache::open(&dir).unwrap();
+        cache.put(1, b"sample").unwrap();
+        let mut file = OpenOptions::new().write(true).open(dir.join("thumbs_0.db")).unwrap();
+        file.seek(SeekFrom::Start(cache.get_entry(1).unwrap().offset.into())).unwrap();
+        file.write_all(b"broken").unwrap();
+        assert!(cache.get(1).is_none());
+        drop(file);
+        drop(cache);
+        assert!(SlabCache::open(&dir).unwrap().get(1).is_none());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -976,6 +956,7 @@ mod tests {
         cache.flush().unwrap();
 
         // 2. Measure cache reopening (startup latency)
+        drop(cache);
         let open_start = Instant::now();
         let reopened_cache = SlabCache::open(&temp_dir).unwrap();
         let open_duration = open_start.elapsed();
@@ -1029,6 +1010,48 @@ mod tests {
     }
 
     #[test]
+    fn test_second_writer_is_rejected_without_changing_cache() {
+        let dir = isolated_dir("exclusive_writer");
+        let cache = SlabCache::open(&dir).unwrap();
+        cache.put(1, b"first thumbnail").unwrap();
+        cache.flush().unwrap();
+        let before = directory_snapshot(&dir);
+        assert!(SlabCache::open(&dir).is_err(), "a second writer can overwrite the first writer's append range");
+        assert_eq!(directory_snapshot(&dir), before);
+        cache.put(2, b"second thumbnail").unwrap();
+        drop(cache);
+        let reopened = SlabCache::open(&dir).unwrap();
+        assert_eq!(reopened.get(1).as_deref(), Some(b"first thumbnail".as_slice()));
+        assert_eq!(reopened.get(2).as_deref(), Some(b"second thumbnail".as_slice()));
+        drop(reopened);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn test_competing_writer_child() {
+        let Some(dir) = std::env::var_os("LAP_SLAB_COMPETING_WRITER") else { return; };
+        assert!(SlabCache::open(PathBuf::from(dir)).is_err(), "another process opened the live cache for writing");
+    }
+
+    #[test]
+    fn test_second_process_cannot_overwrite_live_thumbnails() {
+        let dir = isolated_dir("process_writer");
+        let cache = SlabCache::open(&dir).unwrap();
+        cache.put(1, b"first thumbnail").unwrap();
+        cache.flush().unwrap();
+        let before = directory_snapshot(&dir);
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "slabs::tests::test_competing_writer_child", "--nocapture"])
+            .env("LAP_SLAB_COMPETING_WRITER", &dir)
+            .status().unwrap();
+        assert!(status.success());
+        assert_eq!(directory_snapshot(&dir), before);
+        assert_eq!(cache.get(1).as_deref(), Some(b"first thumbnail".as_slice()));
+        drop(cache);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn test_valid_reopen_append_control() {
         let dir = isolated_dir("lap113_control");
         {
@@ -1066,20 +1089,9 @@ mod tests {
             cache.flush().unwrap();
         }
         let file = OpenOptions::new().write(true).open(dir.join("thumbs_0.db")).unwrap();
-        file.set_len(10).unwrap();
+        file.set_len(14).unwrap();
         drop(file);
-        let before = directory_snapshot(&dir);
-        let cache = match SlabCache::open(&dir) {
-            Ok(cache) => cache,
-            Err(_) => {
-                // Rejecting the damaged cache unchanged is an allowed policy.
-                assert_eq!(directory_snapshot(&dir), before);
-                assert!(SlabCache::open(&dir).is_err());
-                assert_eq!(directory_snapshot(&dir), before);
-                std::fs::remove_dir_all(&dir).unwrap();
-                return;
-            }
-        };
+        let cache = SlabCache::open(&dir).unwrap();
         assert_eq!(cache.get(1).as_deref(), Some(b"AAAA".as_slice()));
         assert!(cache.get(2).is_none());
         assert!(cache.get_raw(2).is_none());

@@ -56,7 +56,7 @@ fn opted_in(config: &crate::t_config::AppConfig, background: bool, stage: Stage)
 }
 
 fn stage_enabled(stage: Stage) -> bool {
-    background_enabled() && crate::t_config::load_app_config()
+    !crate::t_storage::is_db_migration_in_progress() && background_enabled() && crate::t_config::load_app_config()
         .map(|config| opted_in(&config, background_enabled(), stage)).unwrap_or(false)
 }
 
@@ -124,6 +124,7 @@ pub struct AiProgress {
     pub descriptions_pending: i64,
     pub cuda_available: bool,
     pub gpu_status: Option<String>,
+    pub runtime_notice: Option<String>,
 }
 
 pub fn ai_progress() -> Result<AiProgress, String> {
@@ -158,6 +159,7 @@ pub fn ai_progress() -> Result<AiProgress, String> {
         scenes_pending,
         descriptions_pending: 0, // Summaries are synthesized on demand from existing detections.
         cuda_available,
+        runtime_notice: crate::t_ai::runtime_notice(),
         gpu_status: Some(if !errors.is_empty() { errors.join(" · ") }
             else if cuda_available { "CUDA ready; opted-in detection runs only while idle.".into() }
             else { "CUDA has not been initialized. Detection is opt-in and GPU-only.".into() }),

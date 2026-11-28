@@ -125,6 +125,7 @@ fn recipe_value(params: t_image::EditParams) -> Result<Value, String> {
     if let Some(local)=value["picasa"].get("local") { crate::t_edit_local::validate(local)?; }
     value.as_object_mut().unwrap().remove("autoEnhance");
     value.as_object_mut().unwrap().remove("autoEnhancePreset");
+    value.as_object_mut().unwrap().remove("luckyDenoise");
     value.as_object_mut().unwrap().remove("sourceFileId");
     let rotate=value["rotate"].as_i64().unwrap_or(0);
     if rotate % 90 != 0 || value["cropAngle"].as_f64().is_none_or(|a| !a.is_finite() || a.abs()>45.0) {
@@ -145,6 +146,7 @@ fn snapshot(doc: &Value) -> Value {
         "recipe": doc["recipe"],
         "auto_enhance": auto_enhance,
         "auto_enhance_preset": preset,
+        "lucky_denoise": doc["lucky_denoise"].as_bool().unwrap_or(false),
         "revision": doc["revision"].as_u64().unwrap_or(0),
         "step": doc["step"].as_str().unwrap_or("Edit")
     })
@@ -205,15 +207,19 @@ fn change(conn: &mut rusqlite::Connection, file_id: i64, action: EditChange) -> 
             };
             updated["auto_enhance"]=json!(next_enable);
             updated["auto_enhance_preset"]=json!(next_preset);
+            updated["lucky_denoise"]=json!(next_enable && next_preset==1);
             updated["step"]=json!("I'm Feeling Lucky");
         },
         EditChange::Reset=>{
             updated["recipe"]=Value::Null;
             updated["auto_enhance"]=json!(false);
             updated["auto_enhance_preset"]=json!(0);
+            updated["lucky_denoise"]=json!(false);
             updated["step"]=json!("Undo All Edits");
         },
-        EditChange::Paste(value,preset)=>{
+        EditChange::Paste(mut value,preset)=>{
+            let denoise=value.as_object_mut().and_then(|v|v.remove("luckyDenoise")).and_then(|v|v.as_bool()).unwrap_or(false);
+            if preset.is_some() { updated["lucky_denoise"]=json!(denoise); }
             updated["recipe"]=value;
             // The copied photo's I'm Feeling Lucky style comes with it; without one the target keeps its own.
             if let Some(p)=preset {updated["auto_enhance"]=json!(true);updated["auto_enhance_preset"]=json!(p);}
@@ -227,6 +233,7 @@ fn change(conn: &mut rusqlite::Connection, file_id: i64, action: EditChange) -> 
         EditChange::Lucky=>{
             updated["auto_enhance"]=json!(true);
             updated["auto_enhance_preset"]=json!(1);
+            updated["lucky_denoise"]=json!(true);
             updated["step"]=json!("I'm Feeling Lucky");
         },
         // The editor's Orig / 1-5 buttons (LAP-100): that style directly, 0 = Original.
@@ -235,6 +242,7 @@ fn change(conn: &mut rusqlite::Connection, file_id: i64, action: EditChange) -> 
             if style>0 || current["auto_enhance"].as_bool().unwrap_or(false) {
                 updated["auto_enhance"]=json!(style>0);
                 updated["auto_enhance_preset"]=json!(style);
+                updated["lucky_denoise"]=json!(style==1);
                 updated["step"]=json!("I'm Feeling Lucky");
             }
         },
@@ -245,6 +253,7 @@ fn change(conn: &mut rusqlite::Connection, file_id: i64, action: EditChange) -> 
         if updated["recipe"]==current["recipe"]
             && updated["auto_enhance"]==current["auto_enhance"]
             && updated["auto_enhance_preset"]==current["auto_enhance_preset"]
+            && updated["lucky_denoise"]==current["lucky_denoise"]
         {
             return Ok(doc.to_string());
         }
@@ -259,7 +268,11 @@ fn change(conn: &mut rusqlite::Connection, file_id: i64, action: EditChange) -> 
     doc["recipe"]=updated["recipe"].clone();
     doc["auto_enhance"]=updated["auto_enhance"].clone();
     doc["auto_enhance_preset"]=updated["auto_enhance_preset"].clone();
+    doc["lucky_denoise"]=json!(updated["lucky_denoise"].as_bool().unwrap_or(false));
     doc["step"]=updated["step"].clone();
+    const HISTORY_LIMIT: usize = 50;
+    history.drain(..history.len().saturating_sub(HISTORY_LIMIT));
+    redo.drain(..redo.len().saturating_sub(HISTORY_LIMIT));
     doc["history"]=json!(history);doc["redo"]=json!(redo);doc["history_version"]=json!(2);
     let text=serde_json::to_string(&doc).map_err(|e|e.to_string())?;
     tx.execute("UPDATE afiles SET edits=?1 WHERE id=?2",rusqlite::params![text,file_id]).map_err(|e|e.to_string())?;
@@ -328,7 +341,7 @@ pub fn effects_from_doc(doc: &Value) -> Value {
         Value::Object(obj)
     }).unwrap_or(Value::Null);
 
-    json!({
+    let mut effects=json!({
         "cropAngle": recipe.get("cropAngle").and_then(Value::as_f64).unwrap_or(0.0),
         "filter": recipe.get("filter").cloned().unwrap_or(Value::Null),
         "brightness": recipe.get("brightness").cloned().unwrap_or(Value::Null),
@@ -339,7 +352,9 @@ pub fn effects_from_doc(doc: &Value) -> Value {
         "autoEnhance": auto_enhance,
         "autoEnhancePreset": preset,
         "picasa": picasa,
-    })
+    });
+    if doc["lucky_denoise"]==true { effects["luckyDenoise"]=json!(true); }
+    effects
 }
 
 pub fn copy_effects(file_id: i64) -> Result<Value, String> {
@@ -453,6 +468,8 @@ pub fn paste_effects_on(
             continue;
         }
 
+        let mut recipe=recipe;
+        if effects["luckyDenoise"]==true { recipe["luckyDenoise"]=json!(true); }
         match change(conn, id, EditChange::Paste(recipe, preset)) {
             Ok(_) => ok.push(id),
             Err(e) => failed.push(json!({"id": id, "error": e})),
@@ -680,6 +697,7 @@ pub fn render_params(file_id:i64,path:&str,edits:Option<&str>,base_only:bool)->R
     value["orientation"]=json!(t_image::get_image_orientation(path));
     value["sourceFileId"]=json!(file_id);
     value["autoEnhance"]=json!(doc["auto_enhance"].as_bool().unwrap_or(false));
+    value["luckyDenoise"]=json!(doc["lucky_denoise"].as_bool().unwrap_or(false));
     value["autoEnhancePreset"]=json!(doc["auto_enhance_preset"].as_u64().map(|v| crate::t_enhance::normalize_preset(v as u8)).unwrap_or(1));
     serde_json::from_value(value).map_err(|e|e.to_string())
 }
@@ -833,6 +851,7 @@ fn revision_doc(doc: &Value, revision: u64) -> Option<Value> {
     let entries = doc["history"].as_array().into_iter().chain(doc["redo"].as_array()).flatten();
     entries.filter(|e| e["revision"].as_u64() == Some(revision)).last().map(|e| json!({
         "recipe": e["recipe"], "auto_enhance": e["auto_enhance"], "auto_enhance_preset": e["auto_enhance_preset"],
+        "lucky_denoise": e["lucky_denoise"].as_bool().unwrap_or(false),
         "revision": revision,
     }))
 }
@@ -996,6 +1015,27 @@ mod tests {
     }
 
     #[test]
+    fn lucky_denoise_keeps_original_pixels_and_legacy_recipe_on_undo() {
+        let old=json!({"auto_enhance":true,"auto_enhance_preset":1,"history_version":2});
+        let mut conn=edits_conn(&old);
+        let new=state(Some(&change(&mut conn,1,EditChange::Lucky).unwrap()));
+        assert_eq!(effects_from_doc(&new)["luckyDenoise"], true);
+        assert!(render_params(1,"",Some(&new.to_string()),false).unwrap().lucky_denoise);
+        let original=image::DynamicImage::ImageRgba8(image::RgbaImage::from_fn(256,8,|x,_|
+            image::Rgba([x as u8,x as u8,x as u8,73])));
+        let mut rendered=original.clone();
+        crate::t_enhance::render_lucky(&mut rendered,1,true);
+        let mut legacy=original.clone();
+        crate::t_enhance::apply_auto_enhance_preset(&mut legacy,1);
+        assert_eq!(legacy,rendered);
+        let undo=state(Some(&change(&mut conn,1,EditChange::Undo).unwrap()));
+        assert_eq!(undo["auto_enhance"],true);
+        assert_ne!(undo["lucky_denoise"],true);
+        let redo=state(Some(&change(&mut conn,1,EditChange::Redo).unwrap()));
+        assert_eq!(redo["lucky_denoise"],true);
+    }
+
+    #[test]
     fn crop_resize_clip_faces_and_reject_invalid_crops() {
         let p=json!({"orientation":1,"rotate":90,"cropAngle":0,"crop":{"x":5,"y":4,"width":50,"height":70},"resize":{"width":100,"height":140}});
         validate_geometry(&p,80,60).unwrap();
@@ -1019,6 +1059,19 @@ mod tests {
         assert_eq!(state(Some(&reset))["auto_enhance"],false);
         let undo_reset=change(&mut conn,1,EditChange::Undo).unwrap();
         assert_eq!(state(Some(&undo_reset))["recipe"]["rotate"],90);
+    }
+
+    #[test]
+    fn undo_history_retains_only_the_latest_fifty_edits() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE afiles(id INTEGER PRIMARY KEY, edits TEXT); INSERT INTO afiles VALUES(1,NULL);").unwrap();
+        for i in 0..55 {
+            change(&mut conn, 1, EditChange::Style(1 + i % 2)).unwrap();
+        }
+        for _ in 0..50 { change(&mut conn, 1, EditChange::Undo).unwrap(); }
+        assert!(change(&mut conn, 1, EditChange::Undo).is_err());
+        for _ in 0..50 { change(&mut conn, 1, EditChange::Redo).unwrap(); }
+        assert!(change(&mut conn, 1, EditChange::Redo).is_err());
     }
 
     #[test]

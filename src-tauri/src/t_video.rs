@@ -156,31 +156,43 @@ fn ffprobe_sidecar_name() -> &'static str {
 }
 
 fn find_sidecar(name: &str) -> Option<PathBuf> {
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    {
+        return crate::t_models::media_tool_path(if name.starts_with("ffprobe") { "ffprobe.exe" } else { "ffmpeg.exe" });
+    }
+    #[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
     SIDE_CAR_DIR.get().and_then(|dir| {
         let path = dir.join(name);
         if path.exists() { Some(path) } else { None }
     })
 }
 
-fn sidecar_command(sidecar_name: &str, fallback: &str) -> tokio::process::Command {
-    let bin = find_sidecar(sidecar_name).unwrap_or_else(|| PathBuf::from(fallback));
+pub fn tools_available() -> bool {
+    find_sidecar(ffmpeg_sidecar_name()).is_some() && find_sidecar(ffprobe_sidecar_name()).is_some()
+}
+
+fn sidecar_command(sidecar_name: &str) -> Result<tokio::process::Command, String> {
+    let bin = find_sidecar(sidecar_name).ok_or_else(|| {
+        crate::t_media_tools::needed();
+        "FFmpeg media tools are not installed. Open Settings > Search > Model downloads.".to_string()
+    })?;
     #[cfg(unix)]
     {
         let mut cmd = tokio::process::Command::new("nice");
         cmd.arg("-n").arg("19").arg(bin);
-        cmd
+        Ok(cmd)
     }
     #[cfg(not(unix))]
     {
-        tokio::process::Command::new(bin)
+        Ok(tokio::process::Command::new(bin))
     }
 }
 
-fn ffprobe_command() -> tokio::process::Command {
-    sidecar_command(ffprobe_sidecar_name(), "ffprobe")
+fn ffprobe_command() -> Result<tokio::process::Command, String> {
+    sidecar_command(ffprobe_sidecar_name())
 }
-fn ffmpeg_command() -> tokio::process::Command {
-    sidecar_command(ffmpeg_sidecar_name(), "ffmpeg")
+fn ffmpeg_command() -> Result<tokio::process::Command, String> {
+    sidecar_command(ffmpeg_sidecar_name())
 }
 
 fn debug_stderr() -> std::process::Stdio {
@@ -218,7 +230,7 @@ fn should_skip_duration_probe(file_path: &str) -> bool {
 
 /// Internal: Run ffprobe with bounded resource limits and configurable timeout.
 async fn probe_json_with_timeout(file_path: &str, timeout_secs: u64) -> Result<Value, String> {
-    let mut cmd = ffprobe_command();
+    let mut cmd = ffprobe_command()?;
 
     cmd.args(["-v", "quiet"]);
     if crate::t_image::is_heic_path(file_path) {
@@ -310,6 +322,7 @@ async fn probe_json_for_video_request(
 /// Get video duration asynchronously.
 #[allow(dead_code)]
 pub async fn get_video_duration(file_path: &str) -> Result<u64, String> {
+    if !tools_available() { crate::t_media_tools::needed(); return Ok(0); }
     let json = probe_json_with_timeout(file_path, INDEX_PROBE_TIMEOUT_SECS).await?;
     Ok(json["format"]["duration"]
         .as_str()
@@ -452,7 +465,7 @@ async fn run_thumbnail_command(
     strategy: ThumbnailStrategy,
     timeout_secs: u64,
 ) -> Result<Option<Vec<u8>>, String> {
-    let mut cmd = ffmpeg_command();
+    let mut cmd = ffmpeg_command()?;
 
     // Fast seek: -ss before -i (input-side seeking, near-instant but less precise)
     if let ThumbnailStrategy::FastSeek(t) = strategy {
@@ -527,6 +540,10 @@ pub async fn get_video_thumbnail(
     known_duration: Option<u64>,
     seek_percent: Option<u8>,
 ) -> Result<Option<Vec<u8>>, String> {
+    if !tools_available() {
+        crate::t_media_tools::needed();
+        return Ok(None);
+    }
     let probe = probe_json_async(file_path).await.ok();
     let stream_map = if crate::t_image::is_heic_path(file_path) {
         heif_primary_image(probe.as_ref().ok_or("Cannot probe HEIF primary image")?)?.0
@@ -618,15 +635,8 @@ pub fn get_video_thumbnail_sync(
     known_duration: Option<u64>,
     seek_percent: Option<u8>,
 ) -> Result<Option<Vec<u8>>, String> {
-    let handle = tokio::runtime::Handle::try_current().map_err(|_| "No runtime handle")?;
-    tokio::task::block_in_place(|| {
-        handle.block_on(get_video_thumbnail(
-            file_path,
-            sz,
-            known_duration,
-            seek_percent,
-        ))
-    })
+    if !tools_available() { crate::t_media_tools::needed(); return Ok(None); }
+    block_on_video(get_video_thumbnail(file_path, sz, known_duration, seek_percent))
 }
 
 #[derive(Default)]
@@ -679,6 +689,7 @@ fn video_dimensions(video: &Value) -> (u32, u32) {
 }
 
 pub async fn get_video_metadata_async(file_path: &str) -> Result<VideoMetadata, String> {
+    if !tools_available() { crate::t_media_tools::needed(); return Ok(VideoMetadata::default()); }
     let json = probe_json_with_timeout(file_path, INDEX_PROBE_TIMEOUT_SECS).await?;
 
     if crate::t_image::is_heic_path(file_path) {
@@ -1003,9 +1014,23 @@ async fn analyze_strategy(json: &Value, file_path: &str) -> VideoAction {
     VideoAction::Transcode
 }
 
+fn block_on_video<F: std::future::Future>(future: F) -> F::Output {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) => tokio::task::block_in_place(|| handle.block_on(future)),
+        Err(_) => tauri::async_runtime::block_on(future),
+    }
+}
+
 pub fn get_video_metadata(file_path: &str) -> Result<VideoMetadata, String> {
-    let handle = tokio::runtime::Handle::try_current().map_err(|_| "No runtime handle")?;
-    tokio::task::block_in_place(|| handle.block_on(get_video_metadata_async(file_path)))
+    if !tools_available() { crate::t_media_tools::needed(); return Ok(VideoMetadata::default()); }
+    block_on_video(get_video_metadata_async(file_path))
+}
+
+#[test]
+fn plain_video_worker_can_drive_runtime_io() {
+    std::thread::spawn(|| block_on_video(async {
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    })).join().unwrap();
 }
 
 fn first_exist(meta: &HashMap<String, String>, keys: &[&str]) -> Option<String> {
@@ -1143,6 +1168,10 @@ pub async fn prepare_video(
         return Err(EXTERNAL_PLAYER_REQUIRED_ERROR.to_string());
     }
 
+    // Fail before probing, retries or cache/process bookkeeping when optional.
+    let _ = ffprobe_command()?;
+    let _ = ffmpeg_command()?;
+
     let request_id = request_id.unwrap_or_else(|| {
         state
             .task_counter
@@ -1252,7 +1281,7 @@ pub async fn prepare_video(
 
     // Processing loop with global deadline — all stages (remux, transcode, fallback) share one budget.
     loop {
-        let mut cmd = ffmpeg_command();
+        let mut cmd = ffmpeg_command()?;
 
         cmd.arg("-i").arg(&file_path);
         cmd.args(["-map", "0:v:0", "-map", "0:a:0?"]);

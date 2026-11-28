@@ -348,7 +348,7 @@
               <div class="min-w-0 flex flex-col gap-0.5 text-sm leading-5">
                 <div>{{ $t('settings.image_search.search_model') }}</div>
                 <div class="text-xs text-base-content/30">
-                  {{ imageSearchModelHint }}
+                  {{ aiProgress?.runtime_notice || imageSearchModelHint }}
                 </div>
               </div>
               <select
@@ -556,6 +556,10 @@
                 <option v-for="option in rawThumbnailSourceOptions" :key="option.value" :value="option.value">{{ option.label }}</option>
               </select>
             </div>
+            <div class="flex items-center justify-between gap-4 px-1 text-sm">
+              <span>Unused thumbnails</span>
+              <button class="btn btn-sm btn-ghost" :disabled="cleaningCache" @click="cleanCatalogueCache">{{ cleaningCache ? 'Cleaning...' : 'Clean unused thumbnail cache' }}</button>
+            </div>
           </div>
 
           <!-- map -->
@@ -617,7 +621,7 @@
             <div class="flex items-center justify-between gap-4 px-1 rounded-box hover:bg-base-100/10 transition-colors duration-200">
               <div class="flex flex-col gap-0.5 text-sm leading-5">
                 <div>Folder Manager</div>
-                <div class="text-xs text-base-content/30">Configure scan scope and privacy settings for folders and libraries</div>
+                <div class="text-xs text-base-content/30">Choose which folders LapCasa includes and scans</div>
               </div>
               <button
                 type="button"
@@ -738,11 +742,6 @@
             <SettingsAbout v-if="config.settings.tabIndex === 7" />
             <div v-else><h2 class="font-bold">{{ $t('settings.search_preview.about_title') }}</h2><p>{{ $t('settings.search_preview.about_description') }}</p><button class="btn btn-sm" @click="selectSettingsCategory(7)">{{ $t('settings.search_preview.open_about') }}</button></div>
         </div>
-        <div v-if="!!searchQuery.trim() || config.settings.tabIndex === 8" :data-settings-tab="8" data-settings-section="libraries" data-libraries-settings class="space-y-3 p-2">
-          <p>A library is a separate photo index containing folders, faces and edits; use one unless you want independent collections.</p>
-          <p>Current library: <strong>{{ currentLibraryName }}</strong></p>
-          <button type="button" class="btn btn-sm" @click="showManageLibraries = true">Manage Libraries</button>
-        </div>
 
         <Teleport v-for="(match, index) in searchMatches" :key="index" :to="match.row">
           <div data-search-breadcrumb class="settings-search-breadcrumb">{{ match.breadcrumb }}</div>
@@ -787,8 +786,6 @@
       @cancel="showFolderManager = false"
       @ok="showFolderManager = false"
     />
-    <ManageLibraries v-if="showManageLibraries" :switch-on-confirm="false"
-      @ok="onLibrariesConfirmed" @updated="onLibrariesUpdated" @cancel="showManageLibraries = false" />
   </div>
 </template>
 
@@ -816,6 +813,7 @@ import {
   isFaceIndexing,
   isUsingCustomDbStorage,
   setImageSearchModel,
+  cleanUnusedThumbnailCache,
 } from '@/common/api';
 import { isLinux, isMac, setTheme, SCALE_VALUES, isEditableTarget } from '@/common/utils';
 import { getShortcutLabels, ShortcutActionId, ShortcutPlatform } from '@/common/shortcuts';
@@ -830,13 +828,22 @@ import MessageBox from '@/components/MessageBox.vue';
 import BackupDialog from '@/components/BackupDialog.vue';
 import RestoreDialog from '@/components/RestoreDialog.vue';
 import FolderManager from '@/components/FolderManager.vue';
-import ManageLibraries from '@/components/ManageLibraries.vue';
 import TButton from '@/components/TButton.vue';
 
 /// i18n
 const { locale, messages, t } = useI18n();
 const localeMsg = computed(() => messages.value[config.settings.language] as any);
 const toast = useToast();
+const cleaningCache = ref(false);
+async function cleanCatalogueCache() {
+  if (cleaningCache.value) return;
+  cleaningCache.value = true;
+  try {
+    const result = await cleanUnusedThumbnailCache();
+    toast.success(`Removed ${result?.filesRemoved ?? 0} unused thumbnail files`);
+  } catch (error: any) { toast.error(error?.message || String(error)); }
+  finally { cleaningCache.value = false; }
+}
 type ExperimentalAiKey = 'scene' | 'objects' | 'ocr' | 'description';
 const experimentalAi = ref<Record<ExperimentalAiKey, boolean>>({ scene: false, objects: false, ocr: false, description: false });
 const aiConfigSaving = ref(false);
@@ -879,7 +886,6 @@ const settingsTabs = [
   'settings.advanced.title',
   'settings.shortcuts.title',
   'settings.about.title',
-  'msgbox.manage_libraries.libraries',
 ];
 // --- JetBrains / PyCharm Style Settings Full-Text Search ---
 const searchQuery = ref('');
@@ -926,8 +932,6 @@ const settingSectionsCatalog = [
   // Tab 7: About
   { id: 'about', tab: 7, title: 'About LapCasa', keywords: ['about', 'version', 'build', 'github', 'license', 'credits', 'feedback', 'privacy'], labels: ['settings.search_preview.about_title', 'settings.search_preview.about_description', 'settings.search_preview.open_about', 'settings.about.package.app_description', 'settings.about.package.version', 'settings.about.package.build_time', 'settings.about.package.license', 'settings.about.package.link', 'settings.about.package.github', 'settings.about.package.feedback', 'settings.about.package.privacy'] },
 
-  // Tab 8: Libraries
-  { id: 'libraries', tab: 8, title: 'Manage Libraries', keywords: ['library', 'libraries', 'create library', 'switch library', 'current library', 'manage'] }
 ];
 
 const settingsContentRef = ref<HTMLElement | null>(null);
@@ -1027,25 +1031,9 @@ onUpdated(filterSettings);
 onUnmounted(() => { (globalThis.CSS as any)?.highlights?.delete('settings-match'); });
 onMounted(async () => { await nextTick(); filterSettings(); searchInputRef.value?.focus(); });
 
-const showManageLibraries = ref(false);
-const currentLibraryName = ref('');
-async function refreshLibraryName() {
-  const app = await getAppConfig();
-  currentLibraryName.value = app?.libraries.find((l: any) => l.id === app.current_library_id)?.name || '';
-}
-async function onLibrariesUpdated() {
-  await refreshLibraryName();
-  await emit('libraries-settings-updated');
-}
-async function onLibrariesConfirmed(payload: any) {
-  showManageLibraries.value = false;
-  await emit('libraries-settings-confirmed', payload);
-  await refreshLibraryName();
-}
 
 const appWindow = getCurrentWebviewWindow()
 let unlistenCloseRequested: (() => void) | null = null;
-let unlistenLibrarySwitched: (() => void) | null = null;
 const dbStorageDir = ref('');
 const isChangingDbStorage = ref(false);
 const hasCustomDbStorage = ref(false);
@@ -1636,8 +1624,6 @@ onMounted(async () => {
   }
   config.settings.imageSearch.model = 0;
   applyWindowScale(Number(config.settings.scale || 1));
-  void refreshLibraryName();
-  unlistenLibrarySwitched = await listen('library-switched', refreshLibraryName);
   // Window-state restoration can replace the creation size with an older,
   // taller Options window. Resize before loading optional model metadata.
   await updateSettingsWindowSize(Number(config.settings.scale || 1));
@@ -1661,7 +1647,6 @@ onMounted(async () => {
 onUnmounted(() => {
   aiSettingsDisposed = true;
   clearInterval(aiProgressTimer);
-  unlistenLibrarySwitched?.();
   if (unlistenCloseRequested) {
     unlistenCloseRequested();
     unlistenCloseRequested = null;

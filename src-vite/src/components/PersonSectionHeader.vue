@@ -13,9 +13,9 @@
       <span class="text-xs text-base-content/50 tabular-nums">{{ photoCount.toLocaleString() }} {{ photoCount === 1 ? 'photo' : 'photos' }}</span>
     </div>
     <div v-if="suggestionCount > 0" class="ml-auto flex flex-col items-end gap-0.5 shrink-0">
-      <span class="text-[11px] text-orange-700 tabular-nums">
+      <button type="button" class="text-[11px] text-orange-700 tabular-nums cursor-pointer" title="Show suggestions at the end of this person's photos" @click.stop="jumpToSuggestions">
         {{ suggestionCount.toLocaleString() }} {{ suggestionCount === 1 ? 'suggestion' : 'suggestions' }}
-      </span>
+      </button>
       <div class="flex items-center gap-1">
         <button
           type="button"
@@ -74,6 +74,12 @@ const suggestionCount = computed(() => stateOf(props.personId).suggestions.size)
 const photoCount = computed(() => (props.personId > 0 && loaded.value ? stateOf(props.personId).confirmed : props.count));
 
 // Same as Picasa's "?" button: show only this person's pending suggestions.
+function jumpToSuggestions() {
+  window.dispatchEvent(new CustomEvent('lapcasa-person-suggestions', {
+    detail: { personId: props.personId },
+  }));
+}
+
 function reviewSuggestions() {
   window.dispatchEvent(new CustomEvent('lapcasa-person-review', {
     detail: { personId: props.personId, name: props.label },

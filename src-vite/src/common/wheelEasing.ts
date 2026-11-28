@@ -1,5 +1,5 @@
 // Independently reconstructed from the Picasa wheel-motion observations.
-// Evidence and external contracts: C:/Data/lap052/picasa-wheel-re/findings.json.
+
 const rawEase = (x: number) => x < 1
   ? x - 1 + Math.exp(-x)
   : Math.exp(-1) + (1 - Math.exp(1 - x)) * (1 - Math.exp(-1));

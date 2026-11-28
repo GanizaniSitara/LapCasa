@@ -35,6 +35,32 @@ use tokio::sync::Semaphore;
 use walkdir::WalkDir;
 
 static THUMB_GENERATION_LOCKS: OnceLock<ThumbGenerationLocks> = OnceLock::new();
+
+#[cfg(test)]
+mod optional_media_tests {
+    use super::*;
+
+    #[test]
+    fn missing_decoder_keeps_mixed_media_indexable_and_marks_retryable_placeholders() {
+        assert!(!t_video::tools_available(),"unit tests must not use installed media tools");
+        let root=std::env::temp_dir().join(format!("lap119-mixed-{}",uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        image::RgbImage::new(32,24).save(root.join("photo.jpg")).unwrap();
+        fs::write(root.join("clip.mp4"),b"synthetic clip, deliberately no external decoder").unwrap();
+        fs::write(root.join("unsupported.heic"),b"synthetic unsupported HEIC").unwrap();
+        let started=std::time::Instant::now();
+        for (index,(name,kind)) in [("photo.jpg",1),("clip.mp4",2),("unsupported.heic",1)].into_iter().enumerate() {
+            let path=root.join(name);let path=path.to_str().unwrap();
+            let file=AFile::new(1,path,kind).unwrap();
+            assert_eq!(file.name,name);
+            let thumb=AThumb::new_for_library(index as i64+1,path,kind,1,200,false,"fixture",None,None).unwrap().unwrap();
+            if name=="photo.jpg" { assert_eq!(thumb.error_code,0);assert!(thumb.thumb_data.is_some()); }
+            else { assert_eq!(thumb.error_code,3);assert!(thumb.thumb_data.is_none());assert!(!thumb.is_stale(path,200)); }
+        }
+        assert!(started.elapsed()<std::time::Duration::from_secs(2),"missing optional tools must not wait for process timeouts");
+        fs::remove_dir_all(root).unwrap();
+    }
+}
 static THUMB_BACKGROUND_TASKS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 static THUMB_BACKGROUND_GENERATION_PERMITS: OnceLock<Arc<Semaphore>> = OnceLock::new();
 const MAX_BACKGROUND_THUMB_GENERATIONS: usize = 4;
@@ -748,6 +774,7 @@ impl Album {
         )
         .map_err(|e| e.to_string())?;
 
+        crate::t_folder_rules::relocate(&tx, old_path, new_path)?;
         tx.commit().map_err(|e| e.to_string())?;
         Ok(())
     }
@@ -1413,8 +1440,9 @@ impl AFolder {
 
     /// Move a folder subtree by updating its paths and album ID.
     pub fn move_folder(old_path: &str, new_album_id: i64, new_path: &str) -> Result<usize, String> {
-        let conn = open_conn()?;
-        let result = conn
+        let mut conn = open_conn()?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let result = tx
             .execute(
                 "UPDATE afolders
                 SET path = CONCAT(?3, SUBSTRING(path, LENGTH(?1) + 1)), album_id = ?2
@@ -1427,6 +1455,8 @@ impl AFolder {
                 ],
             )
             .map_err(|e| e.to_string())?;
+        crate::t_folder_rules::relocate(&tx, old_path, new_path)?;
+        tx.commit().map_err(|e| e.to_string())?;
         Ok(result)
     }
 
@@ -1477,6 +1507,7 @@ impl AFolder {
                 ],
             )
             .map_err(|e| e.to_string())?;
+        crate::t_folder_rules::relocate(&tx, old_path, new_path)?;
         tx.commit().map_err(|e| e.to_string())?;
         Ok(result)
     }
@@ -1781,6 +1812,9 @@ impl FolderScanState {
         Ok(())
     }
 }
+
+/// Compact search rows travel to the grid as [id, date, size, width, height, rotation, visible, file_type].
+pub(crate) type SearchIndexRow = (i64, i64, i64, u32, u32, i32, bool, i64);
 
 /// Define the album file struct
 #[derive(Debug, Serialize, Deserialize)]
@@ -2095,34 +2129,18 @@ impl ACollection {
         let mut conn = open_conn()?;
         Self::ensure_exists(&conn, collection_id)?;
 
-        // Find which file ids already exist in this collection
-        let placeholders = unique_file_ids
-            .iter()
-            .map(|_| "?")
-            .collect::<Vec<_>>()
-            .join(",");
-        let existing_sql = format!(
-            "SELECT file_id FROM acollections_files WHERE collection_id = ?1 AND file_id IN ({})",
-            placeholders
-        );
-        let mut params_for_existing: Vec<Box<dyn rusqlite::types::ToSql>> =
-            vec![Box::new(collection_id)];
-        for id in &unique_file_ids {
-            params_for_existing.push(Box::new(*id));
-        }
-        let existing: HashSet<i64> = {
-            let mut stmt = conn.prepare(&existing_sql).map_err(|e| e.to_string())?;
-            let param_refs: Vec<&dyn rusqlite::types::ToSql> =
-                params_for_existing.iter().map(|p| p.as_ref()).collect();
-            let rows = stmt
-                .query_map(&param_refs[..], |row| row.get::<_, i64>(0))
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        let mut existing = HashSet::new();
+        for chunk in unique_file_ids.chunks(500) {
+            let placeholders = vec!["?"; chunk.len()].join(",");
+            let query = format!("SELECT file_id FROM acollections_files WHERE collection_id = ? AND file_id IN ({placeholders})");
+            let mut stmt = tx.prepare(&query).map_err(|e| e.to_string())?;
+            let params = std::iter::once(&collection_id).chain(chunk.iter());
+            let rows = stmt.query_map(params_from_iter(params), |row| row.get::<_, i64>(0))
                 .map_err(|e| e.to_string())?;
-            let mut set = HashSet::new();
-            for row in rows {
-                set.insert(row.map_err(|e| e.to_string())?);
-            }
-            set
-        };
+            for row in rows { existing.insert(row.map_err(|e| e.to_string())?); }
+        }
 
         let new_file_ids: Vec<i64> = unique_file_ids
             .iter()
@@ -2139,7 +2157,6 @@ impl ACollection {
             return Ok((Vec::new(), skipped_file_ids));
         }
 
-        let tx = conn.transaction().map_err(|e| e.to_string())?;
         let now = Self::now_ts();
         let mut added_file_ids = Vec::new();
         for file_id in new_file_ids {
@@ -2600,8 +2617,8 @@ static GROUPED_IDS: Mutex<Option<Arc<GroupedIds>>> = Mutex::new(None);
 static DATA_VERSION_CONN: Mutex<Option<(String, Connection)>> = Mutex::new(None);
 
 fn library_data_version() -> Option<(String, i64)> {
-    let path = t_storage::get_current_db_path().ok()?;
     let mut guard = DATA_VERSION_CONN.lock().ok()?;
+    let path = t_storage::get_current_db_path().ok()?;
     if guard.as_ref().is_none_or(|(p, _)| *p != path) {
         let conn = Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX).ok()?;
         *guard = Some((path.clone(), conn));
@@ -2662,6 +2679,21 @@ pub struct LibraryVisibleCounts {
     pub all: i64, pub favorite: i64, pub today: i64, pub rated: i64, pub unrated: i64,
     pub rating_1: i64, pub rating_2: i64, pub rating_3: i64, pub rating_4: i64, pub rating_5: i64,
     pub pick: i64, pub reject: i64, pub unreviewed: i64,
+}
+
+#[test]
+fn busy_ai_status_returns_without_waiting_for_inference() {
+    let state = t_ai::AiState(Mutex::new(t_ai::AiEngine::new()));
+    let _inference = state.0.lock().unwrap();
+    assert_eq!(AFile::check_ai_status(&state), "AI Engine Busy");
+}
+
+fn clear_deleted_thumbnails(ids: &[i64]) {
+    for &id in ids {
+        if let Err(error) = crate::t_thumb_cache::remove(id) {
+            eprintln!("Clearing thumbnail for deleted file {id}: {error}");
+        }
+    }
 }
 
 impl AFile {
@@ -3578,6 +3610,7 @@ impl AFile {
             .map_err(|e| e.to_string())?;
         tx.commit().map_err(|e| e.to_string())?;
         if result > 0 {
+            clear_deleted_thumbnails(&[id]);
             crate::t_storage::projections::hook_delete_files(&[id]);
         }
         Ok(result)
@@ -3605,6 +3638,7 @@ impl AFile {
         }
         tx.commit().map_err(|e| e.to_string())?;
         if deleted > 0 {
+            clear_deleted_thumbnails(ids);
             crate::t_storage::projections::hook_delete_files(ids);
         }
         Ok(deleted)
@@ -3652,6 +3686,7 @@ impl AFile {
         }
 
         tx.commit().map_err(|e| e.to_string())?;
+        clear_deleted_thumbnails(replaced_file_ids);
         Ok(updated)
     }
 
@@ -4427,19 +4462,19 @@ impl AFile {
         Self::get_files_by_ids_on(&conn, file_ids)
     }
 
-    /// Ordered id/date/size/geometry/visibility, without offscreen EXIF/path data.
-    pub(crate) fn get_search_index_on(conn: &Connection, file_ids: &[i64]) -> Result<Vec<(i64, i64, i64, u32, u32, i32, bool)>, String> {
+    /// Ordered id/date/size/geometry/visibility and media type, without offscreen EXIF/path data.
+    pub(crate) fn get_search_index_on(conn: &Connection, file_ids: &[i64]) -> Result<Vec<SearchIndexRow>, String> {
         if file_ids.is_empty() { return Ok(Vec::new()); }
         let sql = format!("SELECT a.id,
             COALESCE(NULLIF(a.taken_date,0),NULLIF(a.created_at,0),a.modified_at,0),COALESCE(a.size,0),
-            COALESCE(a.width,0),COALESCE(a.height,0),COALESCE(a.rotate,0),{}
+            COALESCE(a.width,0),COALESCE(a.height,0),COALESCE(a.rotate,0),{},COALESCE(a.file_type,0)
             FROM afiles a JOIN afolders b ON a.folder_id=b.id JOIN albums c ON b.album_id=c.id
             WHERE a.id IN (SELECT value FROM json_each(?1)){}",
             Self::album_joined_filter_predicate("a", "b", "c"), Self::inaccessible_album_filter("b"));
         let mut stmt = conn.prepare(&sql).map_err(|e|e.to_string())?;
         let rows = stmt.query_map([serde_json::to_string(file_ids).map_err(|e|e.to_string())?],
             |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?,
-                row.get::<_, u32>(3)?, row.get::<_, u32>(4)?, row.get::<_, i32>(5)?, row.get::<_, bool>(6)?)))
+                row.get::<_, u32>(3)?, row.get::<_, u32>(4)?, row.get::<_, i32>(5)?, row.get::<_, bool>(6)?, row.get::<_, i64>(7)?)))
             .map_err(|e|e.to_string())?;
         let mut by_id = std::collections::HashMap::new();
         for row in rows { let row = row.map_err(|e|e.to_string())?; by_id.insert(row.0, row); }
@@ -6600,6 +6635,22 @@ impl AFile {
         let mut general = Self::person_section_params(params, 0);
         general.person_since = 0;
         let (joins, where_clause, sql_params) = Self::build_search_query_parts(&general);
+        let plain = Self::build_search_query_parts(&QueryParams::default());
+        // Broad startup can scan the compact overview index. Keep selective/metadata
+        // searches on their existing person-file join instead of scanning every photo.
+        let (overview, from) = if joins == plain.0 && where_clause == plain.1 {
+            (format!(", visible_files AS MATERIALIZED (
+                SELECT a.id, a.size FROM afiles a
+                LEFT JOIN afolders b ON a.folder_id = b.id
+                LEFT JOIN albums c ON b.album_id = c.id
+                {joins}{where_clause}
+             )"), "FROM pf JOIN visible_files a ON a.id = pf.file_id".to_string())
+        } else {
+            (String::new(), format!("FROM pf JOIN afiles a ON a.id = pf.file_id
+                LEFT JOIN afolders b ON a.folder_id = b.id
+                LEFT JOIN albums c ON b.album_id = c.id
+                {joins}{where_clause}"))
+        };
         let sql = format!(
             "WITH named AS (SELECT p.id FROM persons p WHERE {named}),
              pf(person_id, file_id) AS (
@@ -6608,12 +6659,9 @@ impl AFile {
                 UNION SELECT r.person_id, f.file_id FROM face_rejections r JOIN faces f ON f.id = r.face_id
                       WHERE r.created_at >= ? AND r.created_at > unixepoch() - 5 AND r.person_id IN named
                       AND f.id NOT IN (SELECT face_id FROM face_ignores)
-             )
+             ){overview}
              SELECT pf.person_id, COUNT(*), COALESCE(SUM(a.size), 0)
-             FROM pf JOIN afiles a ON a.id = pf.file_id
-             LEFT JOIN afolders b ON a.folder_id = b.id
-             LEFT JOIN albums c ON b.album_id = c.id
-             {joins}{where_clause}
+             {from}
              GROUP BY pf.person_id",
             named = format!("p.id IN ({})", order.iter().map(|(id, _)| id.to_string()).collect::<Vec<_>>().join(",")),
         );
@@ -6822,8 +6870,10 @@ impl AFile {
         if let Some(show) = params.show_hidden {
             set_show_hidden_pictures(show);
         }
-        static CACHE: std::sync::Mutex<Option<(String, std::time::Instant, Vec<FolderSection>)>> =
-            std::sync::Mutex::new(None);
+        // Foreground, selection and a retiring background load can interleave.
+        // Keep the same bounded set of load identities as the People cache.
+        static CACHE: std::sync::Mutex<Vec<(String, std::time::Instant, Vec<FolderSection>)>> =
+            std::sync::Mutex::new(Vec::new());
         // Startup issues several grouped requests at once; the first computes, the rest wait.
         static COMPUTING: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _computing = COMPUTING.lock();
@@ -6842,16 +6892,18 @@ impl AFile {
             hidden_state_epoch()
         );
         if let Ok(cache) = CACHE.lock() {
-            if let Some((cached_key, at, sections)) = cache.as_ref() {
-                if *cached_key == key && at.elapsed() < std::time::Duration::from_secs(120) {
-                    return Ok(sections.clone());
-                }
+            if let Some((_, _, sections)) = cache.iter().find(|(cached_key, at, _)| {
+                *cached_key == key && at.elapsed() < std::time::Duration::from_secs(120)
+            }) {
+                return Ok(sections.clone());
             }
         }
         let sections = Self::folder_sections_on(&*open_conn()?, params)?;
         trace.mark("computed", sections.len());
         if let Ok(mut cache) = CACHE.lock() {
-            *cache = Some((key, std::time::Instant::now(), sections.clone()));
+            cache.retain(|(cached_key, _, _)| *cached_key != key);
+            cache.push((key, std::time::Instant::now(), sections.clone()));
+            if cache.len() > 4 { cache.remove(0); }
         }
         Ok(sections)
     }
@@ -8173,8 +8225,12 @@ impl AFile {
     // --- AI Logic ---
 
     /// check ai status
-    pub fn check_ai_status(state: &State<t_ai::AiState>) -> String {
-        let engine = state.0.lock().unwrap();
+    pub fn check_ai_status(state: &t_ai::AiState) -> String {
+        let engine = match state.0.try_lock() {
+            Ok(engine) => engine,
+            Err(std::sync::TryLockError::WouldBlock) => return "AI Engine Busy".into(),
+            Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+        };
         if engine.is_loaded() {
             "AI Models Loaded".to_string()
         } else {
@@ -8188,7 +8244,7 @@ impl AFile {
         params: &ImageSearchParams,
     ) -> Result<Option<Vec<f32>>, String> {
         if !params.search_text.is_empty() {
-            let mut engine = state.0.lock().unwrap();
+            let mut engine = state.0.lock().unwrap_or_else(|e| e.into_inner());
             Ok(Some(engine.encode_text(&params.search_text)?))
         } else if let Some(file_id) = params.file_id.filter(|&id| id > 0) {
             match Self::get_embedding_by_id(file_id) {
@@ -8232,7 +8288,7 @@ impl AFile {
         }
 
         // 4. Generate embedding
-        let mut engine = state.0.lock().unwrap();
+        let mut engine = state.0.lock().unwrap_or_else(|e| e.into_inner());
 
         // Optimized: Use thumbnail if available (much faster than loading original)
         // Fallback to original file if thumbnail is missing or fails to process
@@ -8896,7 +8952,7 @@ impl AThumb {
         // Catalog metadata may have come from the old IFD1 reader. Generation
         // uses the same PRIMARY reader as recipes and JPEG viewer orientation.
         let orientation = if matches!(file_type,1|3) {t_image::get_image_orientation(file_path)} else {orientation};
-        let (thumb_data, error_code) = match file_type {
+        let (thumb_data, mut error_code) = match file_type {
             1 => {
                 // image
                 if let Some(ext) = t_utils::get_file_extension(file_path) {
@@ -8960,6 +9016,10 @@ impl AThumb {
             _ => (None, 1),
         };
 
+        if error_code != 0 && !t_video::tools_available()
+            && (file_type == 2 || t_image::is_ffmpeg_backed_image_path(file_path) || t_image::is_heic_path(file_path)) {
+            error_code = 3; // Missing optional decoder, retryable when it is installed.
+        }
         let thumb_mtime = Self::get_source_mtime(file_path);
         let thumb_key = thumb_data.as_ref().map(|_| {
             Self::build_thumb_key(
@@ -9102,45 +9162,48 @@ impl AThumb {
             return Ok(HashMap::new());
         }
 
-        let placeholders = std::iter::repeat("?")
-            .take(file_ids.len())
-            .collect::<Vec<_>>()
-            .join(",");
-        let query = format!(
-            "SELECT id, file_id, error_code, thumb_data, thumb_key, thumb_mtime, thumb_size, updated_at
-            FROM athumbs WHERE file_id IN ({})",
-            placeholders
-        );
         let conn = open_conn()?;
-        let mut stmt = conn.prepare(&query).map_err(|e| e.to_string())?;
-        let rows = stmt
-            .query_map(params_from_iter(file_ids.iter()), |row| {
-                Ok(Self {
-                    id: Some(row.get(0)?),
-                    file_id: row.get(1)?,
-                    error_code: row.get(2)?,
-                    thumb_data: row.get(3)?,
-                    thumb_key: row.get(4)?,
-                    thumb_mtime: row.get(5)?,
-                    thumb_size: row.get(6)?,
-                    updated_at: row.get(7)?,
-                    thumb_data_base64: None,
-                })
-            })
-            .map_err(|e| e.to_string())?;
-
         let mut thumbs = HashMap::with_capacity(file_ids.len());
-        for row in rows {
-            let thumb = Self::hydrate_output_bytes_for_library(
-                row.map_err(|e| e.to_string())?,
-                library_id,
-            )?;
-            thumbs.insert(thumb.file_id, thumb);
+        for chunk in file_ids.chunks(500) {
+            let placeholders = std::iter::repeat("?")
+                .take(chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let query = format!(
+                "SELECT id, file_id, error_code, thumb_data, thumb_key, thumb_mtime, thumb_size, updated_at
+                FROM athumbs WHERE file_id IN ({})",
+                placeholders
+            );
+            let mut stmt = conn.prepare(&query).map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params_from_iter(chunk.iter()), |row| {
+                    Ok(Self {
+                        id: Some(row.get(0)?),
+                        file_id: row.get(1)?,
+                        error_code: row.get(2)?,
+                        thumb_data: row.get(3)?,
+                        thumb_key: row.get(4)?,
+                        thumb_mtime: row.get(5)?,
+                        thumb_size: row.get(6)?,
+                        updated_at: row.get(7)?,
+                        thumb_data_base64: None,
+                    })
+                })
+                .map_err(|e| e.to_string())?;
+
+            for row in rows {
+                let thumb = Self::hydrate_output_bytes_for_library(
+                    row.map_err(|e| e.to_string())?,
+                    library_id,
+                )?;
+                thumbs.insert(thumb.file_id, thumb);
+            }
         }
         Ok(thumbs)
     }
 
     fn is_stale(&self, file_path: &str, _thumbnail_size: u32) -> bool {
+        if self.error_code == 3 && t_video::tools_available() { return true; }
         if self.error_code == 0 && !self.thumb_key.as_deref().is_some_and(|k|k.starts_with(t_image::ORIENTATION_CACHE_PREFIX)) {return true;}
         // A quality setting change must not invalidate the existing cache while
         // browsing. Explicit refresh actions regenerate at the requested size.
@@ -9327,7 +9390,7 @@ impl AThumb {
             _ => Self {
                 id: None,
                 file_id,
-                error_code: 1,
+                error_code: if !t_video::tools_available() && (file_type == 2 || t_image::is_ffmpeg_backed_image_path(file_path) || t_image::is_heic_path(file_path)) { 3 } else { 1 },
                 thumb_data: None,
                 thumb_key: None,
                 thumb_mtime: Self::get_source_mtime(file_path),
@@ -9386,7 +9449,7 @@ impl AThumb {
         }
 
         if let Ok(Some(thumbnail)) = Self::fetch(file_id) {
-            if thumbnail.error_code == 1 {
+            if matches!(thumbnail.error_code, 1 | 3) {
                 if thumbnail.is_stale(file_path, thumbnail_size) {
                     let _ = Self::delete(file_id);
                     return Ok(None);
@@ -9428,7 +9491,7 @@ impl AThumb {
             return Ok(None);
         }
 
-        if thumbnail.error_code == 1 {
+        if matches!(thumbnail.error_code, 1 | 3) {
             if thumbnail.is_stale(file_path, thumbnail_size) {
                 let _ = Self::delete(thumbnail.file_id);
                 return Ok(None);
@@ -9640,6 +9703,48 @@ impl AThumb {
         }
 
         Ok(None)
+    }
+
+    /// Retry only placeholders caused by the missing optional decoder, in bounded batches.
+    pub fn retry_media_tools(app: &tauri::AppHandle) -> Result<(), String> {
+        let library_id=Self::get_current_library_id();
+        // Keep the original database connection throughout decoding. A library
+        // switch must never write this library's thumbnails into the next one.
+        let conn=open_conn()?;
+        let mut cursor=0i64;
+        loop {
+            if library_id!=Self::get_current_library_id() { break; }
+            let batch: Vec<(i64,String,String,i64,i32,Option<i64>,u32)> = {
+                let mut stmt=conn.prepare("SELECT a.id,b.path,a.name,COALESCE(a.file_type,0),COALESCE(a.e_orientation,1),a.duration,COALESCE(t.thumb_size,200)
+                    FROM athumbs t JOIN afiles a ON a.id=t.file_id JOIN afolders b ON b.id=a.folder_id
+                    WHERE t.error_code IN (1,3) AND a.id>?1 ORDER BY a.id LIMIT 128").map_err(|e|e.to_string())?;
+                let rows=stmt.query_map(params![cursor],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?))).map_err(|e|e.to_string())?;
+                rows.collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())?
+            };
+            if batch.is_empty() { break; }
+            for (id,folder,name,file_type,orientation,duration,size) in batch {
+                cursor=id;
+                if library_id!=Self::get_current_library_id() { return Ok(()); }
+                let path=Path::new(&folder).join(&name).to_string_lossy().into_owned();
+                if file_type!=2 && !t_image::is_ffmpeg_backed_image_path(&path) && !t_image::is_heic_path(&path) { continue; }
+                let mut known_duration=duration.map(|d|d as u64);
+                if let Ok(metadata)=t_video::get_video_metadata(&path) {
+                    if metadata.width>0 && metadata.height>0 {
+                        conn.execute("UPDATE afiles SET width=?1,height=?2,duration=?3 WHERE id=?4",
+                            params![metadata.width,metadata.height,metadata.duration,id]).map_err(|e|e.to_string())?;
+                        known_duration=Some(metadata.duration);
+                    }
+                }
+                let Some(thumb)=Self::new_for_library(id,&path,file_type,orientation,size.max(1),false,&library_id,known_duration,None)? else { continue };
+                conn.execute("UPDATE athumbs SET error_code=?1,thumb_data=?2,thumb_key=?3,thumb_mtime=?4,updated_at=?5 WHERE file_id=?6",
+                    params![thumb.error_code,thumb.thumb_data,thumb.thumb_key,thumb.thumb_mtime,thumb.updated_at,id]).map_err(|e|e.to_string())?;
+                if library_id==Self::get_current_library_id() && thumb.error_code==0 {
+                    crate::native_grid::refresh_file(id);
+                    let _=app.emit("thumbnail_ready",serde_json::json!({"file_ids":[id],"invalidate":true}));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// delete a thumbnail from db
@@ -10407,12 +10512,16 @@ impl Person {
 
     pub(crate) fn people_order_on(conn: &Connection, sort: i64, include_unnamed: bool, minimum: i64, hide_duplicates: bool) -> Result<Vec<(i64, String)>, String> {
         let query = format!(
-            "SELECT p.id, p.name, COUNT(DISTINCT a.id) AS count
+            "WITH visible_files AS MATERIALIZED (
+                SELECT a.id FROM afiles a JOIN afolders b ON b.id = a.folder_id
+                WHERE 1{}
+             ),
+             overview_faces AS MATERIALIZED (SELECT id, person_id, file_id FROM faces)
+             SELECT p.id, p.name, COUNT(DISTINCT a.id) AS count
              FROM persons p
-             JOIN faces f ON f.person_id = p.id
-             JOIN afiles a ON a.id = f.file_id
-             JOIN afolders b ON b.id = a.folder_id
-             WHERE f.id NOT IN (SELECT face_id FROM face_ignores){}
+             JOIN overview_faces f ON f.person_id = p.id
+             JOIN visible_files a ON a.id = f.file_id
+             WHERE f.id NOT IN (SELECT face_id FROM face_ignores)
              GROUP BY p.id
              HAVING {}
              ORDER BY {}",
@@ -10982,36 +11091,11 @@ impl Face {
 
     /// Reset all face data: delete all faces and persons
     pub fn reset_all() -> Result<(), String> {
-        let conn = open_conn()?;
-
-        // Use a transaction
-        conn.execute("BEGIN TRANSACTION", params![])
+        let mut conn = open_conn()?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        tx.execute_batch("DELETE FROM faces; DELETE FROM persons; UPDATE afiles SET has_faces = 0;")
             .map_err(|e| e.to_string())?;
-
-        if let Err(e) = conn.execute("DELETE FROM faces", params![]) {
-            let _ = conn.execute("ROLLBACK", params![]);
-            return Err(e.to_string());
-        }
-
-        if let Err(e) = conn.execute("DELETE FROM persons", params![]) {
-            let _ = conn.execute("ROLLBACK", params![]);
-            return Err(e.to_string());
-        }
-
-        // Reset has_faces flag in afiles
-        if let Err(e) = conn.execute("UPDATE afiles SET has_faces = 0", params![]) {
-            let _ = conn.execute("ROLLBACK", params![]);
-            return Err(e.to_string());
-        }
-
-        // Vacuum to reclaim space (optional, but good for reset)
-        // Note: VACUUM cannot be run inside a transaction in some SQLite versions/modes,
-        // but here we just commit first.
-
-        conn.execute("COMMIT", params![])
-            .map_err(|e| e.to_string())?;
-
-        Ok(())
+        tx.commit().map_err(|e| e.to_string())
     }
 
     /// Get faces for a specific file
@@ -11544,6 +11628,7 @@ impl AGpsMapPoint {
 }
 
 /// get connection to the db
+const MAX_IDLE_CONNECTIONS: usize = 8;
 static CONN_POOL: Mutex<Vec<(String, Connection)>> = Mutex::new(Vec::new());
 /// Path of the library db currently known to be corrupt. Corruption state is stored per-path
 /// (not a bare bool) so `is_database_corrupted()` is always relative to the *current* library:
@@ -11553,7 +11638,7 @@ static CORRUPTED_DB_PATH: Mutex<Option<String>> = Mutex::new(None);
 
 /// Message returned when the current library is flagged corrupt. Shared so callers (e.g.
 /// switch_library) can decide from the returned error itself instead of re-reading the global flag.
-pub const DB_CORRUPTED_MSG: &str = "Database is corrupted. Please switch to another library.";
+pub const DB_CORRUPTED_MSG: &str = "The photo catalogue is unavailable. Restore a backup from Settings > Advanced.";
 
 /// Lock the corruption mark, recovering the guard if the mutex was poisoned. The guarded value is
 /// a plain `Option<String>` that is always safe to read, so a poison must never fail *open* into
@@ -11577,7 +11662,7 @@ pub fn is_database_corrupted() -> bool {
             // This bool is the sole signal behind the startup guards and the UI banner; a transient
             // config-read failure must be diagnosable rather than silently reported as healthy.
             eprintln!("is_database_corrupted: failed to resolve current db path: {}", e);
-            false
+            true
         }
     }
 }
@@ -11615,14 +11700,76 @@ fn is_corruption_error(err: &str) -> bool {
 }
 
 /// A pooled connection that returns to the global pool on Drop.
-pub(crate) struct PooledConn(Option<(String, Connection)>);
+static CHECKED_OUT: Mutex<usize> = Mutex::new(0);
+static CONNECTION_RETURNED: std::sync::Condvar = std::sync::Condvar::new();
+
+struct Checkout;
+impl Checkout {
+    fn acquire() -> Result<Self, String> {
+        let mut count = CHECKED_OUT.lock().map_err(|e| e.to_string())?;
+        if t_storage::is_db_migration_in_progress() { return Err("Catalogue is moving".into()); }
+        *count += 1;
+        Ok(Self)
+    }
+}
+impl Drop for Checkout {
+    fn drop(&mut self) {
+        let mut count = CHECKED_OUT.lock().unwrap_or_else(|e| e.into_inner());
+        *count -= 1;
+        CONNECTION_RETURNED.notify_all();
+    }
+}
+
+pub(crate) fn drain_connections() -> Result<(), String> {
+    let count = CHECKED_OUT.lock().map_err(|e| e.to_string())?;
+    let (count, _) = CONNECTION_RETURNED.wait_timeout_while(count, Duration::from_secs(30), |n| *n != 0)
+        .map_err(|e| e.to_string())?;
+    if *count != 0 { return Err("Catalogue connections are still busy".into()); }
+    clear_conn_pool();
+    DATA_VERSION_CONN.lock().map_err(|e| e.to_string())?.take();
+    Ok(())
+}
+
+pub(crate) struct PooledConn(Option<(String, Connection)>, #[allow(dead_code)] Checkout);
+
+fn return_idle_connection(pool: &Mutex<Vec<(String, Connection)>>, entry: (String, Connection)) {
+    if !entry.1.is_autocommit() {
+        return;
+    }
+    if let Ok(mut idle) = pool.lock() {
+        if idle.len() < MAX_IDLE_CONNECTIONS {
+            idle.push(entry);
+        }
+    }
+    // Surplus connections close here after releasing the pool mutex.
+}
+
+#[test]
+fn idle_connection_pool_discards_unfinished_transactions() {
+    let pool = Mutex::new(Vec::new());
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch("BEGIN").unwrap();
+    return_idle_connection(&pool, ("fixture".into(), db));
+    assert!(pool.lock().unwrap().is_empty());
+}
+
+#[test]
+fn idle_connection_pool_retains_eight_connections_after_a_burst() {
+    let pool = Mutex::new(Vec::new());
+    for _ in 0..MAX_IDLE_CONNECTIONS + 3 {
+        return_idle_connection(&pool, ("fixture".into(), Connection::open_in_memory().unwrap()));
+    }
+    assert_eq!(pool.lock().unwrap().len(), 8);
+    let (path, connection) = pool.lock().unwrap().pop().unwrap();
+    assert_eq!(connection.query_row("SELECT 1", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+    return_idle_connection(&pool, (path, connection));
+    assert_eq!(pool.lock().unwrap().len(), 8);
+}
 
 impl Drop for PooledConn {
     fn drop(&mut self) {
         if let Some(entry) = self.0.take() {
-            if let Ok(mut pool) = CONN_POOL.lock() {
-                pool.push(entry);
-            }
+            return_idle_connection(&CONN_POOL, entry);
         }
     }
 }
@@ -11662,10 +11809,6 @@ fn create_conn() -> Result<(String, Connection), String> {
     let conn = Connection::open(&path)
         .map_err(|e| format!("Failed to open database connection: {}", e))?;
     setup_conn(&conn)?;
-    // Folder Manager rules are referenced by every album visibility query;
-    // make sure the table exists on any library opened (also by lap-cli).
-    let _ = crate::t_folder_rules::migrate(&conn);
-    let _ = conn.execute("ALTER TABLE afiles ADD COLUMN is_hidden INTEGER NOT NULL DEFAULT 0", []);
     Ok((path, conn))
 }
 
@@ -11676,6 +11819,7 @@ pub(crate) fn clear_conn_pool() {
 }
 
 pub(crate) fn open_conn() -> Result<PooledConn, String> {
+    let checkout = Checkout::acquire()?;
     let current_path = t_storage::get_current_db_path()
         .map_err(|e| format!("Failed to get the database file path: {}", e))?;
     if is_path_corrupted(&current_path) {
@@ -11685,12 +11829,12 @@ pub(crate) fn open_conn() -> Result<PooledConn, String> {
         // Only reuse connections pointing to the same DB file
         while let Some((path, conn)) = pool.pop() {
             if path == current_path {
-                return Ok(PooledConn(Some((path, conn))));
+                return Ok(PooledConn(Some((path, conn)), checkout));
             }
             // Stale connection for a different library — drop it
         }
     }
-    Ok(PooledConn(Some(create_conn()?)))
+    Ok(PooledConn(Some(create_conn()?), checkout))
 }
 
 /// create all tables if not exists
@@ -11707,23 +11851,23 @@ pub fn create_db_deferred_check() -> Result<(), String> {
 
 /// Run the full quick_check deferred by `create_db_deferred_check`.
 /// Returns true when it newly marked the current database as corrupted.
-pub fn verify_db_integrity() -> bool {
+pub fn verify_db_integrity() -> Option<bool> {
     let Ok(path) = t_storage::get_current_db_path() else {
-        return false;
+        return None;
     };
     if !Path::new(&path).exists() || is_path_corrupted(&path) {
-        return false;
+        return None;
     }
     match database_is_corrupt(&path) {
         Ok(true) => {
             eprintln!("verify_db_integrity: corruption detected for '{}'", path);
             mark_db_corrupted(&path);
-            true
+            Some(true)
         }
-        Ok(false) => false,
+        Ok(false) => Some(false),
         Err(e) => {
             eprintln!("verify_db_integrity: check skipped ({})", e);
-            false
+            None
         }
     }
 }
@@ -11765,6 +11909,27 @@ fn create_db_with_check(check_pages: bool) -> Result<(), String> {
 #[allow(dead_code)]
 pub fn init_db() -> Result<(), String> {
     create_db()
+}
+
+fn ensure_folder_overview_index(conn: &Connection) -> Result<(), String> {
+    // Startup needs only these small fields, not each photo's embeddings/OCR.
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_afiles_folder_overview
+         ON afiles(folder_id, file_type, width, height, is_hidden, size, taken_date, modified_at, created_at)",
+        [],
+    ).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn ensure_people_overview_indexes(conn: &Connection) -> Result<(), String> {
+    // Counts need person/file pairs, not the face embeddings stored in each row.
+    for sql in [
+        "CREATE INDEX IF NOT EXISTS idx_faces_person_file ON faces(person_id, file_id)",
+        "CREATE INDEX IF NOT EXISTS idx_faces_suggested_file ON faces(suggested_person_id, file_id)",
+    ] {
+        conn.execute(sql, []).map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 fn create_db_internal() -> Result<(), String> {
@@ -12343,6 +12508,9 @@ fn create_db_internal() -> Result<(), String> {
     )
     .map_err(|e| e.to_string())?;
 
+    ensure_folder_overview_index(&conn)?;
+    ensure_people_overview_indexes(&conn)?;
+
     Ok(())
 }
 
@@ -12428,10 +12596,11 @@ mod album_filter_tests {
             UPDATE afiles SET taken_date=NULL,created_at=NULL,modified_at=NULL WHERE id=5;").unwrap();
         // Keep invisible text IDs for visual exclusions, marking them so the
         // frontend never publishes folder-excluded or too-small placeholders.
-        let rows = AFile::get_search_index_on(&conn, &[5,6,4,1,3,2,2,999]).unwrap();
-        assert_eq!(rows, vec![(5,0,50,0,100,0,true),(6,1000,60,1000,1000,0,false),
-            (4,3000,40,0,100,0,true),(1,1000,10,159,159,0,false),
-            (3,2000,30,100,160,0,true),(2,1000,20,160,100,0,true)]);
+        let rows = AFile::get_search_index_on(&conn, &[5,6,4,1,3,2,2,999,15]).unwrap();
+        assert_eq!(rows, vec![(5,0,50,0,100,0,true,1),(6,1000,60,1000,1000,0,false,1),
+            (4,3000,40,0,100,0,true,1),(1,1000,10,159,159,0,false,1),
+            (3,2000,30,100,160,0,true,1),(2,1000,20,160,100,0,true,1),
+            (15,1000,150,1000,1000,0,true,2)]);
         assert!(AFile::get_search_index_on(&conn, &[]).unwrap().is_empty());
     }
 
@@ -13049,6 +13218,40 @@ mod people_view_tests {
     }
 
     #[test]
+    fn people_overview_indexes_preserve_confirmed_suggested_ignored_and_duplicate_counts() {
+        let conn = fixture();
+        conn.execute_batch("ALTER TABLE faces ADD COLUMN embedding BLOB;
+            UPDATE faces SET embedding = zeroblob(262144);
+            INSERT INTO faces(id, file_id, person_id) VALUES (12, 1, 1);
+            INSERT INTO face_ignores VALUES (3, 0);
+            UPDATE afiles SET is_hidden = 1 WHERE id = 4;").unwrap();
+        let snapshot = || {
+            let mut result = Vec::new();
+            for sort in 0..4 {
+                for include_unnamed in [false, true] {
+                    let mut p = params(sort, 0);
+                    p.show_hidden = Some(false);
+                    p.people_include_unnamed = include_unnamed;
+                    result.push(AFile::people_groups_on(&conn, &p).unwrap().into_iter()
+                        .map(|g| (g.id, g.label, g.count, g.size)).collect::<Vec<_>>());
+                }
+            }
+            result
+        };
+        let before = snapshot();
+        ensure_people_overview_indexes(&conn).unwrap();
+        ensure_people_overview_indexes(&conn).unwrap();
+        assert_eq!(before, snapshot());
+        for (column, index) in [("person_id", "idx_faces_person_file"), ("suggested_person_id", "idx_faces_suggested_file")] {
+            let plan: Vec<String> = conn.prepare(&format!(
+                "EXPLAIN QUERY PLAN SELECT id, file_id FROM faces WHERE {column}=1"
+            )).unwrap().query_map([], |row| row.get(3)).unwrap()
+                .collect::<Result<_, _>>().unwrap();
+            assert!(plan.iter().any(|line| line.contains(&format!("COVERING INDEX {index}"))), "{plan:?}");
+        }
+    }
+
+    #[test]
     fn unnamed_sightings_hides_sections_without_deleting_faces() {
         let conn = fixture();
         let mut p = params(0, 0);
@@ -13212,6 +13415,35 @@ mod people_view_tests {
     }
 
     #[test]
+    fn people_overview_materialization_preserves_filtered_pairs_and_sizes() {
+        let conn = fixture();
+        conn.execute_batch("ALTER TABLE afiles ADD COLUMN embeds BLOB;
+            ALTER TABLE afiles ADD COLUMN e_make TEXT;
+            ALTER TABLE faces ADD COLUMN embedding BLOB;
+            UPDATE afiles SET embeds = zeroblob(262144);
+            UPDATE faces SET embedding = zeroblob(262144);
+            UPDATE afiles SET e_make = 'TestCam' WHERE id IN (3, 5, 6);
+            INSERT INTO faces(id, file_id, person_id) VALUES (12, 3, 1);
+            INSERT INTO face_ignores VALUES (3, 0);
+            UPDATE afolders SET is_excluded_from_search = 1 WHERE id = 2;").unwrap();
+        ensure_people_overview_indexes(&conn).unwrap();
+        for sort in 0..4 {
+            let mut p = params(sort, 0);
+            p.start_date = 20;
+            p.end_date = 61;
+            p.make = "TestCam".into();
+            let actual = AFile::people_groups_on(&conn, &p).unwrap();
+            let mut totals = actual.iter().map(|g| (g.id.clone(), g.count, g.size)).collect::<Vec<_>>();
+            totals.sort();
+            assert_eq!(totals, vec![("1".into(), 2, 200), ("2".into(), 2, 200)]);
+            for (_, ids) in sections(&conn, &p) {
+                assert_eq!(ids.len(), 2);
+                assert!(ids.iter().all(|id| [3, 5, 6].contains(id)));
+            }
+        }
+    }
+
+    #[test]
     fn continuous_library_boundary_keeps_person_pairs_and_folder_offsets() {
         let conn = fixture();
         conn.execute_batch("ALTER TABLE afolders ADD COLUMN name TEXT;
@@ -13353,6 +13585,26 @@ mod folder_view_tests {
         let mut images = params(3);
         images.search_file_type = 1;
         assert!(!AFile::folder_sections_on(&conn, &images).unwrap().iter().any(|s| s.path == "/q/c"));
+    }
+
+    #[test]
+    fn folder_overview_index_preserves_filtered_sections_and_avoids_wide_rows() {
+        let conn = fixture();
+        conn.execute("ALTER TABLE afiles ADD COLUMN embeds BLOB", []).unwrap();
+        conn.execute("UPDATE afiles SET embeds = zeroblob(262144)", []).unwrap();
+        conn.execute("UPDATE afiles SET is_hidden = 1 WHERE id = 2", []).unwrap();
+        let p = params(4);
+        let before = serde_json::to_value(AFile::folder_sections_on(&conn, &p).unwrap()).unwrap();
+        ensure_folder_overview_index(&conn).unwrap();
+        ensure_folder_overview_index(&conn).unwrap(); // Existing libraries reopen without rebuilding.
+        let after = serde_json::to_value(AFile::folder_sections_on(&conn, &p).unwrap()).unwrap();
+        assert_eq!(before, after);
+        let plan: Vec<String> = conn.prepare(
+            "EXPLAIN QUERY PLAN SELECT folder_id, file_type, width, height, is_hidden,
+             size, taken_date, modified_at, created_at, id FROM afiles"
+        ).unwrap().query_map([], |row| row.get(3)).unwrap()
+            .collect::<Result<_, _>>().unwrap();
+        assert!(plan.iter().any(|line| line.contains("COVERING INDEX idx_afiles_folder_overview")), "{plan:?}");
     }
 
     /// Timing on a real library copy: LAP_FOLDER_BENCH_DB=<copy of library.db>

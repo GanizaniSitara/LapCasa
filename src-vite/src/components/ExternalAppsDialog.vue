@@ -48,11 +48,11 @@
 
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted } from 'vue';
-import { open as openDialog } from '@tauri-apps/plugin-dialog';
+import { invoke } from '@tauri-apps/api/core';
 import { useI18n } from 'vue-i18n';
 import { getExternalAppDisplayName } from '@/common/api';
 import { config } from '@/common/config';
-import { isMac } from '@/common/utils';
+
 import { IconAdd, IconTrash } from '@/common/icons';
 import ModalDialog from '@/components/ModalDialog.vue';
 import TButton from '@/components/TButton.vue';
@@ -96,19 +96,7 @@ function handleKeyDown(event: KeyboardEvent) {
 }
 
 async function selectExternalApp(kind: ExternalAppKind) {
-  const result = await openDialog({
-    title: kind === 'image'
-      ? localeMsg.value.settings.advanced.external_image_editor
-      : localeMsg.value.settings.advanced.external_video_app,
-    multiple: false,
-    directory: false,
-    ...(isMac
-      ? {
-          defaultPath: '/Applications',
-          filters: [{ name: 'Applications', extensions: ['app'] }],
-        }
-      : {}),
-  });
+  const result = await invoke<string | null>('choose_external_app');
 
   if (!result || Array.isArray(result)) return;
   let displayName = '';
@@ -132,8 +120,13 @@ function setDefaultExternalApp(kind: ExternalAppKind, id: string) {
   config.settings.externalApps[kind].defaultId = id;
 }
 
-function removeExternalApp(kind: ExternalAppKind, id: string) {
+async function removeExternalApp(kind: ExternalAppKind, id: string) {
   const group = config.settings.externalApps[kind];
+  const path = group.apps.find((app: any) => app.id === id)?.path;
+  const other = kind === 'image' ? 'video' : 'image';
+  if (path && !config.externalAppsFor(other).some((app: any) => app.path === path)) {
+    await invoke('forget_external_app', { appPath: path });
+  }
   group.apps = group.apps.filter((app: any) => app.id !== id);
   if (group.defaultId === id) group.defaultId = group.apps[0]?.id || null;
 }

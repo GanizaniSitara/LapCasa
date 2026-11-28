@@ -17,7 +17,7 @@ use tauri::{AppHandle, Emitter};
 
 // cancellation token for face indexing
 #[derive(Clone)]
-pub struct FaceIndexCancellation(pub Arc<Mutex<bool>>);
+pub struct FaceIndexCancellation(pub Arc<std::sync::atomic::AtomicBool>);
 
 // detailed status for face indexing
 #[derive(Clone)]
@@ -699,7 +699,7 @@ pub fn run_face_indexing(
     }
 
     // Reset cancellation flag
-    *cancel_token.lock().unwrap() = false;
+    cancel_token.store(false, std::sync::atomic::Ordering::Release);
 
     // Reset progress
     {
@@ -718,15 +718,15 @@ pub fn run_face_indexing(
             }
         };
 
-        if !crate::t_advanced_ai::background_enabled() || *cancel_token.lock().unwrap() {
+        if !crate::t_advanced_ai::background_enabled() || cancel_token.load(std::sync::atomic::Ordering::Acquire) {
             reset_status();
             return;
         }
 
         // Load models if not already loaded
         {
-            let mut engine = face_state.0.lock().unwrap();
-            if !crate::t_advanced_ai::background_enabled() || *cancel_token.lock().unwrap() {
+            let mut engine = face_state.0.lock().unwrap_or_else(|e| e.into_inner());
+            if !crate::t_advanced_ai::background_enabled() || cancel_token.load(std::sync::atomic::Ordering::Acquire) {
                 reset_status();
                 return;
             }
@@ -822,14 +822,14 @@ pub fn run_face_indexing(
             std::collections::HashMap::new();
 
         for (file_id, file_path, width, height, folder_id) in files {
-            if *cancel_token.lock().unwrap() {
+            if cancel_token.load(std::sync::atomic::Ordering::Acquire) {
                 cancelled = true;
                 break;
             }
 
             // Yield CPU and I/O execution during active user interaction to eliminate grid scroll stutter
-            crate::scheduler::cooperative_yield_blocking_cancellable(|| *cancel_token.lock().unwrap());
-            if *cancel_token.lock().unwrap() {
+            crate::scheduler::cooperative_yield_blocking_cancellable(|| cancel_token.load(std::sync::atomic::Ordering::Acquire));
+            if cancel_token.load(std::sync::atomic::Ordering::Acquire) {
                 cancelled = true;
                 break;
             }
@@ -866,7 +866,7 @@ pub fn run_face_indexing(
                 continue;
             }
 
-            let mut engine = face_state.0.lock().unwrap();
+            let mut engine = face_state.0.lock().unwrap_or_else(|e| e.into_inner());
 
             // The thumbnail in the database when there is one; otherwise the photo itself,
             // oriented and scaled to the same size (full-size detection missed soft faces and
@@ -1004,7 +1004,7 @@ pub fn run_face_indexing(
             },
             || {
                 // Check if user has cancelled
-                *cancel_token_cluster.lock().unwrap()
+                cancel_token_cluster.load(std::sync::atomic::Ordering::Acquire)
             },
         ) {
             Ok(count) => count,
@@ -1013,7 +1013,7 @@ pub fn run_face_indexing(
                 0
             }
         };
-        let cancelled_during_cluster = *cancel_token.lock().unwrap();
+        let cancelled_during_cluster = cancel_token.load(std::sync::atomic::Ordering::Acquire);
 
         // 5. Finished
         let _ = app_handle.emit(

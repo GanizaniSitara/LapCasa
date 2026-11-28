@@ -111,21 +111,35 @@ fn package_root(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     Err("Picasa importer files are missing from this application build".into())
 }
 
-fn python() -> Result<(String, Vec<String>), String> {
-    let mut choices: Vec<(String, Vec<String>)> = Vec::new();
-    if let Ok(path) = std::env::var("LAP_PICASA_PYTHON") { choices.push((path, vec![])); }
-    #[cfg(windows)]
-    {
-        choices.push(("py".into(), vec!["-3".into()]));
+fn python() -> Result<PathBuf, String> {
+    static PYTHON: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    if let Some(exe) = PYTHON.get() { return Ok(exe.clone()); }
+    let mut choices = Vec::new();
+    #[cfg(debug_assertions)]
+    if let Some(exe) = std::env::var_os("LAP_PICASA_PYTHON") {
+        choices.push((PathBuf::from(exe), false));
     }
-    choices.push(("python3".into(), vec![]));
-    choices.push(("python".into(), vec![]));
-    for (exe, args) in choices {
-        let mut command = Command::new(&exe);
-        command.args(&args).args(["-c", "import sys; from PIL import Image; assert sys.version_info >= (3,11)"]);
+    for name in if cfg!(windows) { &["py.exe", "python3.exe", "python.exe"][..] } else { &["python3", "python"][..] } {
+        for dir in std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).filter(|p| p.is_absolute()) {
+            let exe = dir.join(name);
+            if exe.is_file() { choices.push((exe, *name == "py.exe")); }
+        }
+    }
+    for (exe, launcher) in choices {
+        let mut command = Command::new(exe);
+        if launcher { command.arg("-3"); }
+        command.args(["-I", "-c", "import json,sys; from PIL import Image; assert sys.version_info >= (3,11); print(json.dumps(sys.executable))"]);
         #[cfg(windows)]
         { use std::os::windows::process::CommandExt; command.creation_flags(0x08000000); }
-        if command.output().is_ok_and(|out| out.status.success()) { return Ok((exe, args)); }
+        if let Ok(out) = command.output() {
+            if out.status.success() {
+                if let Ok(path) = serde_json::from_slice::<PathBuf>(&out.stdout) {
+                    if path.is_absolute() && path.is_file() {
+                        return Ok(PYTHON.get_or_init(|| path).clone());
+                    }
+                }
+            }
+        }
     }
     Err("Picasa importing is unavailable: Python 3.11 or later with Pillow is required on this computer".into())
 }
@@ -142,11 +156,10 @@ fn job_path(app: &tauri::AppHandle, token: &str) -> Result<PathBuf, String> {
 
 fn run(app: &tauri::AppHandle, mode: &str, job: &Path, token: &str) -> Result<Value, String> {
     let package = package_root(app)?;
-    let (exe, args) = python()?;
+    let exe = python()?;
     let mut command = Command::new(exe);
-    command.args(args).args(["-s", "-c", "import runpy,sys; sys.path.insert(0,sys.argv.pop(1)); runpy.run_module('picasa_import.desktop',run_name='__main__')"])
+    command.args(["-I", "-X", "utf8", "-u", "-c", "import runpy,sys; sys.path.insert(0,sys.argv.pop(1)); runpy.run_module('picasa_import.desktop',run_name='__main__')"])
         .arg(package).arg(mode).arg(job)
-        .env("PYTHONUTF8", "1").env("PYTHONUNBUFFERED", "1")
         .stdout(Stdio::piped()).stderr(Stdio::piped());
     if mode == "apply" { command.arg("--desktop-user-confirmed"); }
     #[cfg(windows)]
@@ -178,7 +191,7 @@ fn run(app: &tauri::AppHandle, mode: &str, job: &Path, token: &str) -> Result<Va
 pub async fn picasa_import_defaults(app: tauri::AppHandle) -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
         package_root(&app)?;
-        let runtime = python().err();
+        let runtime = python();
         let database = crate::t_storage::get_current_db_path()?;
         let conn = rusqlite::Connection::open_with_flags(&database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|e| e.to_string())?;
         let mut stmt = conn.prepare("SELECT path FROM albums ORDER BY id").map_err(|e| e.to_string())?;
@@ -187,7 +200,7 @@ pub async fn picasa_import_defaults(app: tauri::AppHandle) -> Result<Value, Stri
         let contacts = std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
             .map(|p| p.join("Google/Picasa2/contacts/contacts.xml"))
             .filter(|p| p.is_file()).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-        Ok(json!({"contacts": contacts, "targetRoots": roots, "unavailable": runtime}))
+        Ok(json!({"contacts": contacts, "targetRoots": roots, "interpreter": runtime.as_ref().ok(), "unavailable": runtime.as_ref().err()}))
     }).await.map_err(|e| e.to_string())?
 }
 

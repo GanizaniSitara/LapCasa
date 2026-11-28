@@ -68,6 +68,18 @@ pub fn normalize_key(path: &str) -> String {
     key
 }
 
+pub(crate) fn relocate(tx: &rusqlite::Transaction<'_>, old: &str, new: &str) -> Result<(), String> {
+    let old_key = normalize_key(old);
+    let new_key = normalize_key(new);
+    tx.execute(
+        "UPDATE folder_rules SET path_key = ?2 || substr(path_key, length(?1) + 1),
+                                 path = ?3 || substr(path, length(?1) + 1)
+         WHERE path_key = ?1 OR substr(path_key, 1, length(?1) + 1) = ?1 || '/'",
+        rusqlite::params![old_key, new_key, new.trim_end_matches(['/', char::from(92)])],
+    ).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 /// SQL expression producing the normalised key of a path column.
 fn sql_key(column: &str) -> String {
     let base = format!("rtrim(replace({column}, char(92), '/'), '/')");
@@ -301,26 +313,28 @@ pub async fn list_folder_tree(path: String) -> Result<Vec<FolderTreeEntry>, Stri
 }
 
 #[tauri::command]
-pub fn get_folder_modes(paths: Vec<String>) -> Vec<FolderModeState> {
-    let rules = current_rules();
-    paths
-        .into_iter()
-        .map(|path| FolderModeState {
-            mode: effective_mode(&rules, &path).to_string(),
-            explicit_mode: explicit_mode(&rules, &path),
-            path,
-        })
-        .collect()
-}
-
-#[tauri::command]
 pub fn get_folder_rules() -> Vec<FolderRule> {
     current_rules()
 }
 
 /// Set a folder's mode. Never touches files on disk, never removes albums.
 #[tauri::command]
-pub fn set_folder_rule(path: String, mode: Option<String>) -> Result<FolderModeState, String> {
+pub async fn set_folder_rule(state: tauri::State<'_, crate::t_cmds::IndexCancellation>, path: String, mode: Option<String>) -> Result<FolderModeState, String> {
+    // Excluding an entire root must stop its outstanding scan and OS watcher,
+    // without deleting the root or its cascading photo/People records.
+    let mut guards = Vec::new();
+    if mode.as_deref() == Some(MODE_EXCLUDE) {
+        for album in crate::t_sqlite::Album::get_all_albums()? {
+            if normalize_key(&album.path) == normalize_key(&path) {
+                if let Some(id) = album.id {
+                    guards.push(crate::t_utils::AlbumRemovalGuard::acquire(id));
+                    state.0.lock().unwrap().insert(id, true);
+                    crate::t_utils::wait_for_album_scan_end(id).await?;
+                    crate::t_utils::stop_album_watcher(id);
+                }
+            }
+        }
+    }
     let conn = crate::t_sqlite::open_conn()?;
     migrate(&conn)?;
     let now = chrono::Utc::now().timestamp_millis();
@@ -404,6 +418,22 @@ pub async fn add_album_root(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn relocate_moves_only_matching_path_components() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        super::migrate(&conn).unwrap();
+        for path in ["/a_%", "/a_%/child", "/a_%2"] {
+            conn.execute("INSERT INTO folder_rules(path_key,path,mode,updated_at) VALUES (?1,?1,'exclude',0)", [path]).unwrap();
+        }
+        let tx = conn.transaction().unwrap();
+        super::relocate(&tx, "/a_%", "/new").unwrap();
+        tx.commit().unwrap();
+        for path in ["/new", "/new/child", "/a_%2"] {
+            let count: i64 = conn.query_row("SELECT count(*) FROM folder_rules WHERE path_key=?1 AND path=?1 AND mode='exclude'", [path], |r| r.get(0)).unwrap();
+            assert_eq!(count, 1);
+        }
+    }
+
     use super::*;
 
     fn rules(list: &[(&str, &str)]) -> Vec<FolderRule> {
@@ -511,6 +541,20 @@ mod tests {
         assert_eq!(level[1].mode, MODE_EXCLUDE);
         assert_eq!(level[1].explicit_mode.as_deref(), Some(MODE_EXCLUDE));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn catalogue_root_exclusion_retains_people_links_and_edits() {
+        let conn = Connection::open_in_memory().unwrap();
+        migrate(&conn).unwrap();
+        conn.execute_batch("PRAGMA foreign_keys=ON; CREATE TABLE albums(id INTEGER PRIMARY KEY); CREATE TABLE afolders(id INTEGER PRIMARY KEY, album_id INTEGER REFERENCES albums(id) ON DELETE CASCADE, path TEXT); CREATE TABLE afiles(id INTEGER PRIMARY KEY, folder_id INTEGER REFERENCES afolders(id) ON DELETE CASCADE, edits TEXT); CREATE TABLE persons(id INTEGER PRIMARY KEY, name TEXT); CREATE TABLE faces(id INTEGER PRIMARY KEY, file_id INTEGER REFERENCES afiles(id) ON DELETE CASCADE, person_id INTEGER REFERENCES persons(id)); INSERT INTO albums VALUES(1); INSERT INTO afolders VALUES(2,1,'C:/Photos'); INSERT INTO afiles VALUES(3,2,'crop-and-colour'); INSERT INTO persons VALUES(4,'Eric'); INSERT INTO faces VALUES(5,3,4);").unwrap();
+        for (mode, hidden) in [(MODE_EXCLUDE, true), (MODE_ALWAYS, false)] {
+            set_rule_on(&conn, "C:/Photos", Some(mode), 1).unwrap();
+            let excluded: bool = conn.query_row(&format!("SELECT {} FROM afolders", sql_folder_excluded("afolders.id")), [], |r| r.get(0)).unwrap();
+            assert_eq!(excluded, hidden);
+            let records: (i64,String,String) = conn.query_row("SELECT faces.person_id, persons.name, afiles.edits FROM faces JOIN persons ON persons.id=faces.person_id JOIN afiles ON afiles.id=faces.file_id", [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+            assert_eq!(records, (4,"Eric".into(),"crop-and-colour".into()));
+        }
     }
 
     #[test]

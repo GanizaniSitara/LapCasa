@@ -2,7 +2,8 @@
   <!-- Picasa-style left pane: Albums, People and Folders (Picasa's order) as collapsible sections of one
        continuous scrolling column. The long lists do not scroll themselves: Folders is
        virtualised against this column and People pages in as the column nears its end. -->
-  <div ref="scrollerRef" class="relative h-full overflow-x-hidden overflow-y-auto" data-left-pane-stack="true" @scroll="updateSectionInView">
+  <div ref="scrollerRef" class="relative h-full overflow-x-hidden overflow-y-auto" data-left-pane-stack="true" @scroll="updateSectionInView"
+    @wheel.passive="cancelInitialFolderReveal" @pointerdown.capture="cancelInitialFolderReveal" @keydown.capture="cancelInitialFolderReveal">
     <div>
       <section
         ref="albumsRef"
@@ -79,6 +80,7 @@ const personRef = ref<any>(null);
 function onItemEvent(event: Event, index: number) {
   const target = event.target instanceof Element ? event.target : null;
   if (!target || target.closest('input')) return;
+  if (target.closest('[data-folder-branch-toggle]')) return;
   const row = index === SIDEBAR.PERSON ? 'li[id^="person-"]'
     : index === SIDEBAR.SMART_ALBUM ? '.sidebar-item' : 'li[id^="folder-"]';
   if (!target.closest(row)) return;
@@ -104,20 +106,38 @@ const sections = () => [
 ] as const;
 
 // Scrolling lights up the rail icon of the section at the top of the column.
+let initialFolderReveal = config.main.sidebarIndex === SIDEBAR.ALBUM && libConfig.activePane !== 'collection';
+function cancelInitialFolderReveal() {
+  initialFolderReveal = false;
+}
 function updateSectionInView() {
   const scroller = scrollerRef.value;
   if (!scroller) return;
+  if (initialFolderReveal && config.main.sidebarIndex === SIDEBAR.ALBUM && libConfig.activePane !== 'collection') {
+    emit('section-in-view', SIDEBAR.ALBUM);
+    return;
+  }
   let current: number = SIDEBAR.SMART_ALBUM;
   for (const section of sections()) {
     if (section.el && section.el.offsetTop <= scroller.scrollTop + 8) current = section.index;
   }
   emit('section-in-view', current);
 }
+// Lists above Folders arrive asynchronously. Keep the initial destination visible
+// as they grow, until the user starts navigating the column themselves.
+function handleSectionResize() {
+  if (initialFolderReveal && config.main.sidebarIndex === SIDEBAR.ALBUM && libConfig.activePane !== 'collection') {
+    revealSection(SIDEBAR.ALBUM, true);
+  } else {
+    initialFolderReveal = false;
+  }
+  updateSectionInView();
+}
 let resizeObserver: ResizeObserver | null = null;
 onMounted(() => {
-  resizeObserver = new ResizeObserver(() => updateSectionInView());
+  resizeObserver = new ResizeObserver(handleSectionResize);
   for (const section of sections()) if (section.el) resizeObserver.observe(section.el);
-  updateSectionInView();
+  handleSectionResize();
 });
 onBeforeUnmount(() => resizeObserver?.disconnect());
 

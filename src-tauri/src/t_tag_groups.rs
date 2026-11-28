@@ -255,12 +255,18 @@ mod tests {
     #[test]
     fn version_17_creates_groups_with_persistent_ordering() {
         let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch("CREATE TABLE albums(id INTEGER PRIMARY KEY); CREATE TABLE atags(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE); PRAGMA user_version = 16;").unwrap();
+        // A real v16 library also has media tables, which later migrations inspect.
+        conn.execute_batch("CREATE TABLE albums(id INTEGER PRIMARY KEY);
+            CREATE TABLE atags(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE);
+            CREATE TABLE afolders(id INTEGER,path TEXT);
+            CREATE TABLE afiles(id INTEGER,folder_id INTEGER,name TEXT,e_orientation INTEGER,e_make TEXT,width INTEGER,height INTEGER);
+            CREATE TABLE athumbs(file_id INTEGER);
+            PRAGMA user_version = 16;").unwrap();
         crate::t_migration::check_and_migrate(&conn).unwrap();
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 18);
+        assert_eq!(version, 20);
         let a = save_on(&conn, None, "A").unwrap();
         let b = save_on(&conn, None, "B").unwrap();
         let default: i64 = conn

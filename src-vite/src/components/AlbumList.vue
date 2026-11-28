@@ -397,6 +397,7 @@ let unlistenAlbumToggleIndex: (() => void) | undefined;
 let albumCountRequest = 0;
 
 async function refreshAlbumVisibleCounts() {
+  if (uiStore.startupPresented === false) return;
   const request = ++albumCountRequest;
   const libraryId = libConfig._libraryId;
   const counts = await getAlbumVisibleCounts();
@@ -407,6 +408,8 @@ async function refreshAlbumVisibleCounts() {
   ) return;
   libConfig.album.counts = counts;
 }
+
+watch(() => uiStore.startupPresented, shown => { if (shown) void refreshAlbumVisibleCounts(); });
 
 // Computed to check if we're in main album pane
 const isMainPane = computed(() => props.selectionSource === 'album');

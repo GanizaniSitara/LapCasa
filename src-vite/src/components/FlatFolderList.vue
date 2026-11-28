@@ -1,5 +1,5 @@
 <template>
-  <!-- Picasa Folders list: every folder that holds pictures, flat and always open,
+  <!-- Folders list: every folder that holds pictures, with collapsible branches,
        in disk order (top-level folder, then its subfolders). Rows are virtualised
        (fixed 24px height). In the stacked left pane (`scroller` set) the list does not
        scroll itself: it is virtualised against the shared scrolling column. -->
@@ -7,6 +7,7 @@
     ref="scrollRef"
     tabindex="0"
     data-album-list-root="true"
+    :data-folder-display="config.settings.folderDisplay === 'tree' ? 'tree' : 'compact'"
     :class="[scroller ? '' : 'min-h-0 flex-1 overflow-x-hidden overflow-y-auto', 'select-none outline-none']"
     @scroll="onScroll"
     @keydown="onKeyDown"
@@ -23,7 +24,13 @@
             :allowContextMenu="true"
             :treeRoot="false"
             :flat="true"
-            :flatDepth="depthOf(row.folder)"
+            :flatDepth="row.depth"
+            :flatTree="config.settings.folderDisplay === 'tree'"
+            :flatCollapsible="true"
+            :flatHasChildren="row.hasChildren"
+            :flatExpanded="filtering || !collapsedKeys.includes(row.key)"
+            :flatFiltering="filtering"
+            @flat-toggle="toggleBranch(row)"
             @folder-favorite-changed="reload"
             @folder-path-changed="reload"
           />
@@ -43,6 +50,7 @@ import { config, libConfig } from '@/common/config';
 import { useUIStore } from '@/stores/uiStore';
 import { listenIndexFinished } from '@/common/api';
 import { folderSections, loadFolderSections } from '@/common/folderSections';
+import { folderDisplayHierarchy, visibleFolderDisplayRows, type SidebarFolder, type FolderDisplayRow } from '@/common/folderDisplay';
 import { useAlbumSelection } from '@/composables/useAlbumSelection';
 import { SIDEBAR } from '@/common/constants';
 import { isEditableTarget } from '@/common/utils';
@@ -64,14 +72,8 @@ const scrollRef = ref<HTMLElement | null>(null);
 const scrollTop = ref(0);
 const viewportHeight = ref(600);
 
-type FlatFolder = {
-  id: number; album_id: number; name: string; path: string; count: number;
-  is_favorite: boolean; has_subfolders: boolean;
-};
-type Row = { type: 'folder'; key: string; folder: FlatFolder; children: FlatFolder[] };
-
 // Stable folder objects per load: AlbumFolder edits them in place (rename, favorite).
-const folders = computed<FlatFolder[]>(() => folderSections.list.map(section => reactive({
+const folders = computed<SidebarFolder[]>(() => folderSections.list.map(section => reactive({
   id: section.folderId,
   album_id: section.albumId,
   name: section.name,
@@ -80,25 +82,32 @@ const folders = computed<FlatFolder[]>(() => folderSections.list.map(section => 
   is_favorite: section.isFavorite,
   has_subfolders: false,
 })));
-// Indent = how far below its top-level folder (album root) a folder sits on disk.
-const segments = (path: string) => path.replace(/[\\/]+$/, '').split(/[\\/]+/).filter(Boolean).length;
-const depthOf = (folder: FlatFolder) => {
-  const root = props.albumPaths[folder.album_id] || '';
-  return root ? Math.max(0, segments(folder.path) - segments(root)) : 0;
-};
+const hierarchy = computed(() => folderDisplayHierarchy(folders.value, props.albumPaths));
+const collapsedKeys = computed<string[]>(() => Array.isArray(libConfig.album.collapsedFolderKeys) ? libConfig.album.collapsedFolderKeys : []);
+const filtering = computed(() => Boolean(props.filterText?.trim() || props.favoritesOnly));
+const rows = computed(() => visibleFolderDisplayRows(hierarchy.value, collapsedKeys.value, props.filterText, props.favoritesOnly));
 
-const rows = computed<Row[]>(() => {
-  const query = (props.filterText || '').trim().toLocaleLowerCase();
-  const result: Row[] = [];
-  folderSections.list.forEach((_section, index) => {
-    const folder = folders.value[index];
-    if (props.favoritesOnly && !folder.is_favorite) return;
-    if (query && !folder.name.toLocaleLowerCase().includes(query)
-      && !(/[\\/]/.test(query) && folder.path.toLocaleLowerCase().includes(query))) return;
-    result.push({ type: 'folder', key: `folder-${folder.path}`, folder, children: [folder] });
-  });
-  return result;
-});
+function toggleBranch(row: FolderDisplayRow) {
+  if (!row.hasChildren || filtering.value) return;
+  libConfig.album.collapsedFolderKeys = collapsedKeys.value.includes(row.key)
+    ? collapsedKeys.value.filter(key => key !== row.key)
+    : [...collapsedKeys.value, row.key];
+}
+
+function revealSelectedBranch() {
+  const selected = hierarchy.value.find(row => isSelectedPath(row.folder.path));
+  if (!selected) return;
+  const byKey = new Map(hierarchy.value.map(row => [row.key, row]));
+  const ancestors = new Set<string>();
+  let parent = selected.parentKey;
+  while (parent) {
+    ancestors.add(parent);
+    parent = byKey.get(parent)?.parentKey || null;
+  }
+  if (collapsedKeys.value.some(key => ancestors.has(key))) {
+    libConfig.album.collapsedFolderKeys = collapsedKeys.value.filter(key => !ancestors.has(key));
+  }
+}
 
 const firstIndex = computed(() => Math.max(0, Math.floor(scrollTop.value / ROW_HEIGHT) - OVERSCAN));
 const visibleRows = computed(() => {
@@ -149,7 +158,11 @@ function revealSelected() {
   }
   scrollTop.value = el.scrollTop;
 }
-watch(() => [selection.folderPath.value, selection.selected.value, rows.value.length], () => {
+watch(() => [selection.folderPath.value, selection.selected.value], () => {
+  revealSelectedBranch();
+  void nextTick(revealSelected);
+});
+watch(() => [rows.value.length, config.settings.folderDisplay], () => {
   void nextTick(revealSelected);
 });
 
@@ -163,7 +176,7 @@ function onKeyDown(event: KeyboardEvent) {
   if (isEditableTarget(event.target)) return;
   if (uiStore.inputStack.length > 0 || uiStore.activePane !== 'left-sidebar') return;
   if (document.activeElement !== scrollRef.value) return;
-  const folderRows = rows.value.filter(row => row.type === 'folder') as Array<Extract<Row, { type: 'folder' }>>;
+  const folderRows = rows.value;
   if (folderRows.length === 0) return;
   const current = folderRows.findIndex(row => isSelectedPath(row.folder.path));
   let next = current;
@@ -172,6 +185,30 @@ function onKeyDown(event: KeyboardEvent) {
     case 'ArrowDown': next = current < 0 ? 0 : Math.min(folderRows.length - 1, current + 1); break;
     case 'Home': next = 0; break;
     case 'End': next = folderRows.length - 1; break;
+    case 'ArrowLeft': {
+      const row = folderRows[current];
+      if (!row || filtering.value) return;
+      if (row.hasChildren && !collapsedKeys.value.includes(row.key)) {
+        event.preventDefault();
+        toggleBranch(row);
+        return;
+      }
+      next = folderRows.findIndex(parent => parent.key === row.parentKey);
+      if (next < 0) return;
+      break;
+    }
+    case 'ArrowRight': {
+      const row = folderRows[current];
+      if (!row?.hasChildren || filtering.value) return;
+      if (collapsedKeys.value.includes(row.key)) {
+        event.preventDefault();
+        toggleBranch(row);
+        return;
+      }
+      next = folderRows.findIndex(child => child.parentKey === row.key);
+      if (next < 0) return;
+      break;
+    }
     default: return;
   }
   event.preventDefault();

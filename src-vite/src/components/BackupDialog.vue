@@ -1,61 +1,13 @@
 <template>
-  <ModalDialog
-    :title="$t('settings.database.backup_dialog_title')"
-    :width="500"
-    :height="380"
-    @cancel="clickCancel"
-  >
+  <ModalDialog :title="$t('settings.database.backup_dialog_title')" :width="500" :height="380" @cancel="clickCancel">
     <div class="flex flex-col flex-1 min-h-0 overflow-hidden select-none">
-      <div class="text-sm text-base-content/30 mb-2">
-        {{ $t('settings.database.backup_select_hint') }}
-      </div>
-
-      <!-- Select all -->
-      <div class="flex items-center justify-between gap-2 px-1 h-8">
-        <label class="flex items-center gap-2 cursor-pointer text-sm text-base-content/70 hover:text-base-content">
-          <input type="checkbox" class="checkbox checkbox-xs checkbox-primary" :checked="allSelected" :indeterminate="someSelected && !allSelected" @change="toggleAll" />
-          {{ $t('settings.database.backup_select_all') }}
-        </label>
-        <div class="text-sm text-base-content/30">
-          {{ $t('settings.database.backup_estimated_size', { size: formatFileSize(estimatedSize) }) }}
-        </div>
-      </div>
-
-      <!-- Library list -->
-      <div class="flex-1 overflow-y-auto border border-base-content/5 bg-base-300/30 shadow-sm rounded-box p-1">
-        <div
-          v-for="lib in libraries"
-          :key="lib.libraryId"
-          class="flex items-center justify-between px-3 py-2.5 rounded-box hover:bg-base-100/20 cursor-pointer transition-colors"
-          :class="{ 'bg-base-100/10': selectedIds.has(lib.libraryId) }"
-          @click="toggleLib(lib.libraryId)"
-        >
-          <div class="flex items-center gap-2 min-w-0">
-            <input type="checkbox" class="checkbox checkbox-xs checkbox-primary" :checked="selectedIds.has(lib.libraryId)" @click.stop @change="toggleLib(lib.libraryId)" />
-            <span class="truncate text-sm">{{ lib.libraryName }}</span>
-          </div>
-          <span class="shrink-0 text-xs text-base-content/30">{{ formatFileSize(lib.dbFileSize) }}</span>
-        </div>
-      </div>
-
+      <p class="text-sm text-base-content/70">Back up your photo catalogue, including People, albums, tags, ratings and saved edits.</p>
+      <p class="mt-3 text-sm text-base-content/50">Original photos and videos are not included. Keep a separate backup of your photo folders.</p>
+      <p class="mt-3 text-sm text-base-content/50">{{ $t('settings.database.backup_estimated_size', { size: formatFileSize(estimatedSize) }) }}</p>
     </div>
-
-    <!-- Buttons -->
     <div class="flex justify-end items-center gap-2 shrink-0 pt-4">
-      <button
-        class="px-4 py-1.5 rounded-box text-base-content/70 hover:bg-base-100/30 cursor-pointer text-sm"
-        @click="clickCancel"
-      >
-        {{ $t('msgbox.cancel') }}
-      </button>
-      <button
-        class="px-4 py-1.5 rounded-box text-sm cursor-pointer"
-        :class="selectedIds.size > 0 && !isProcessing
-          ? 'bg-primary text-primary-content hover:opacity-90'
-          : 'bg-base-100/40 text-base-content/30 cursor-default'"
-        :disabled="selectedIds.size === 0 || isProcessing"
-        @click="doBackup"
-      >
+      <button class="px-4 py-1.5 rounded-box text-base-content/70 hover:bg-base-100/30 cursor-pointer text-sm" :disabled="isProcessing" @click="clickCancel">{{ $t('msgbox.cancel') }}</button>
+      <button class="px-4 py-1.5 rounded-box text-sm cursor-pointer bg-primary text-primary-content hover:opacity-90" :disabled="isProcessing" @click="doBackup">
         {{ isProcessing ? $t('settings.database.backup_creating') : $t('settings.database.backup') }}
       </button>
     </div>
@@ -63,97 +15,33 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed } from 'vue';
-import { useI18n } from 'vue-i18n';
-import { getDbStorageInfo, backupDatabases } from '@/common/api';
-import { formatFileSize } from '@/common/utils';
-import ModalDialog from '@/components/ModalDialog.vue';
+import { ref } from 'vue';
 import { save } from '@tauri-apps/plugin-dialog';
+import { useI18n } from 'vue-i18n';
+import { backupCatalogue, getDbStorageInfo } from '@/common/api';
+import { formatFileSize } from '@/common/utils';
 import { useToast } from '@/common/toast';
+import ModalDialog from '@/components/ModalDialog.vue';
 
 const emit = defineEmits(['done', 'cancel']);
-const { t, locale, messages } = useI18n();
+const { t } = useI18n();
 const toast = useToast();
-const localeMsg = computed(() => messages.value[locale.value] as any);
-
-interface LibInfo {
-  libraryId: string;
-  libraryName: string;
-  dbFileSize: number;
-}
-
-const libraries = ref<LibInfo[]>([]);
-const selectedIds = ref<Set<string>>(new Set());
 const isProcessing = ref(false);
-
-const allSelected = computed(() =>
-  libraries.value.length > 0 && selectedIds.value.size === libraries.value.length
-);
-const someSelected = computed(() => selectedIds.value.size > 0);
-
-const estimatedSize = computed(() => {
-  let total = 0;
-  for (const id of selectedIds.value) {
-    const lib = libraries.value.find(l => l.libraryId === id);
-    if (lib) total += lib.dbFileSize;
-  }
-  return total;
-});
-
-const toggleLib = (id: string) => {
-  const next = new Set(selectedIds.value);
-  if (next.has(id)) next.delete(id);
-  else next.add(id);
-  selectedIds.value = next;
-};
-
-const toggleAll = () => {
-  if (allSelected.value) {
-    selectedIds.value = new Set();
-  } else {
-    selectedIds.value = new Set(libraries.value.map(l => l.libraryId));
-  }
-};
-
+const estimatedSize = ref(0);
+getDbStorageInfo().then(info => { estimatedSize.value = Number(info?.[0]?.dbFileSize || 0); });
+const clickCancel = () => { if (!isProcessing.value) emit('cancel'); };
 const doBackup = async () => {
-  if (selectedIds.value.size === 0) return;
-  isProcessing.value = true;
-
-  try {
-    // Show save dialog
-    const destPath = await save({
-      title: localeMsg.value.settings?.database?.backup_dialog_title || 'Backup Libraries',
-      defaultPath: `Lap-backup-${new Date().toISOString().slice(0, 10)}.zip`,
-      filters: [{ name: 'ZIP Archive', extensions: ['zip'] }],
-    });
-
-    if (!destPath) {
-      isProcessing.value = false;
-      return;
-    }
-
-    const result = await backupDatabases(Array.from(selectedIds.value), destPath);
-    toast.success(t('settings.database.backup_success', {
-      path: result.filePath,
-      size: formatFileSize(result.fileSize),
-    }));
-    emit('done');
-  } catch (error: any) {
-    toast.error(error.message || error.toString());
-  } finally {
-    isProcessing.value = false;
-  }
-};
-
-const clickCancel = () => {
   if (isProcessing.value) return;
-  emit('cancel');
+  isProcessing.value = true;
+  try {
+    const destPath = await save({ title: t('settings.database.backup_dialog_title'),
+      defaultPath: `LapCasa-backup-${new Date().toISOString().slice(0, 10)}.zip`,
+      filters: [{ name: 'ZIP Archive', extensions: ['zip'] }] });
+    if (!destPath) return;
+    const result = await backupCatalogue(destPath);
+    toast.success(t('settings.database.backup_success', { path: result.filePath, size: formatFileSize(result.fileSize) }));
+    emit('done');
+  } catch (error: any) { toast.error(error?.message || String(error)); }
+  finally { isProcessing.value = false; }
 };
-
-// Load library info on mount
-getDbStorageInfo().then((info) => {
-  libraries.value = info;
-  // Select all by default
-  selectedIds.value = new Set(info.map(l => l.libraryId));
-});
 </script>

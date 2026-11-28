@@ -245,7 +245,17 @@ async fn download_archive(
         hash.update(&buffer[..n]);
     }
     notify("Downloading", received);
+    const MAX_ATTEMPTS: usize = 5;
+    let mut attempts = 0;
     while received < size {
+        if attempts == MAX_ATTEMPTS {
+            return Err(format!("NVIDIA download incomplete after {attempts} attempts. Retry to resume."));
+        }
+        if attempts > 0 {
+            notify("Waiting for network access — approve the firewall prompt; retrying automatically", received);
+            tokio::time::sleep(retry_delay).await;
+        }
+        attempts += 1;
         let mut request = client.get(url).header(reqwest::header::ACCEPT_ENCODING, "identity");
         if received > 0 { request = request.header(reqwest::header::RANGE, format!("bytes={received}-")); }
         let response = request.send().await;
@@ -254,11 +264,7 @@ async fn download_archive(
             Ok(response) if !(response.status().is_server_error() || matches!(response.status().as_u16(), 408 | 429)) => {
                 return Err(format!("NVIDIA download returned HTTP {}", response.status()));
             }
-            _ => {
-                notify("Waiting for network access — approve the firewall prompt; retrying automatically", received);
-                tokio::time::sleep(retry_delay).await;
-                continue;
-            }
+            _ => continue,
         };
         if response.status() == reqwest::StatusCode::PARTIAL_CONTENT {
             let wanted = format!("bytes {received}-{}/{size}", size - 1);
@@ -289,10 +295,7 @@ async fn download_archive(
             }
         }
         file.flush().await.map_err(|e| e.to_string())?;
-        if received < size {
-            notify("Waiting for network access — approve the firewall prompt; retrying automatically", received);
-            tokio::time::sleep(retry_delay).await;
-        }
+
     }
     if format!("{:x}", hash.finalize()) != expected {
         // Discard corrupt bytes so the next explicit attempt can recover.
@@ -401,6 +404,15 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
         (result, server.join().unwrap(), bytes)
     }
+    #[tokio::test]
+    async fn download_stops_after_five_failures_and_preserves_partial_bytes() {
+        let responses = vec!["HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(); 5];
+        let (result, requests, bytes) = test_download("exhausted", b"abc", responses, "").await;
+        assert!(result.unwrap_err().contains("5 attempts"));
+        assert_eq!(requests.len(), 5);
+        assert_eq!(bytes, b"abc");
+    }
+
     #[tokio::test]
     async fn download_retries_service_failure_and_resumes_interrupted_body() {
         let hash = format!("{:x}", Sha256::digest(b"abcdef"));

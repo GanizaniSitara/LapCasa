@@ -39,9 +39,8 @@
           class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] leading-tight select-none border shrink-0 transition-all"
           :class="getChipClass(token.type)"
         >
-          <span class="text-xs shrink-0 leading-none">{{ getChipIcon(token.type) }}</span>
           <span class="font-medium opacity-70 shrink-0">{{ getChipLabel(token.type) }}:</span>
-          <span class="font-semibold truncate max-w-[90px]">{{ token.value }}</span>
+          <span class="font-semibold truncate max-w-[90px]">{{ token.type === 'scope' ? getChipLabel(token.value) : token.value }}</span>
           <button
             type="button"
             class="ml-0.5 rounded-full hover:bg-base-content/20 p-0.5 text-base-content/50 hover:text-base-content cursor-pointer transition-colors"
@@ -106,6 +105,7 @@
       >
         <span class="font-medium shrink-0">{{ option.label }}:</span>
         <span class="truncate font-semibold text-base-content">"{{ option.value }}"</span>
+        <span v-if="option.type !== 'all'" class="ml-auto tabular-nums text-base-content/50">{{ categoryCounts?.[option.type === 'text' ? 'ocr' : option.type] ?? (countsFailed ? '—' : '…') }}</span>
       </div>
     </div>
   </div>
@@ -115,8 +115,11 @@
 import { ref, computed, watch, onMounted, onUnmounted, nextTick, getCurrentInstance, type PropType } from 'vue';
 import { IconClose, IconSearch } from '@/common/icons';
 import { listen } from '@tauri-apps/api/event';
+import { invoke } from '@tauri-apps/api/core';
 import { cancelPlainSearch, submitPlainSearch } from '@/common/plainSearch';
 import { useUIStore } from '@/stores/uiStore';
+import { config } from '@/common/config';
+import { normalizeSearchFilters } from '@/common/searchFilters';
 
 export interface SearchToken {
   type: 'person' | 'tag' | 'object' | 'text' | 'ocr' | 'raw' | string;
@@ -124,7 +127,7 @@ export interface SearchToken {
 }
 
 interface FacetOption {
-  type: 'person' | 'tag' | 'object' | 'scene' | 'text';
+  type: 'all' | 'person' | 'tag' | 'object' | 'scene' | 'text';
   label: string;
   value: string;
 }
@@ -161,6 +164,31 @@ const tokens = ref<SearchToken[]>(props.initialTokens ? [...props.initialTokens]
 const isFocused = ref(false);
 const showDropdown = ref(false);
 const selectedIndex = ref(-1);
+const categoryCounts = ref<Record<string, number> | null>(null);
+const countsFailed = ref(false);
+let countRevision = 0;
+let countTimer: ReturnType<typeof setTimeout> | null = null;
+
+watch([inputValue, tokens, () => config.search.fileType], () => {
+  const revision = ++countRevision;
+  if (countTimer) clearTimeout(countTimer);
+  categoryCounts.value = null;
+  countsFailed.value = false;
+  if (!inputValue.value.trim()) return;
+  countTimer = setTimeout(async () => {
+    try {
+      const filters = normalizeSearchFilters(tokens.value);
+      if (filters === null) { countsFailed.value = true; return; }
+      const counts = await invoke<Record<string, number>>('search_categories', {
+        query: inputValue.value.trim(), filters,
+        fileType: Number(config.search.fileType || 0),
+      });
+      if (revision === countRevision) categoryCounts.value = counts;
+    } catch {
+      if (revision === countRevision) countsFailed.value = true;
+    }
+  }, 250);
+}, { deep: true });
 
 let unlistenKeydown: () => void;
 let lastSubmitTime = 0;
@@ -171,10 +199,9 @@ const isExpanded = computed(() => {
 
 const facetOptions = computed<FacetOption[]>(() => {
   const query = inputValue.value.trim();
-  const scene = /^scene:\s*(.*)$/i.exec(query);
-  if (scene) return scene[1].trim() ? [{ type: 'scene', label: 'Scene', value: scene[1].trim() }] : [];
   if (!query) return [];
   return [
+    { type: 'all', label: 'Search everything', value: query },
     { type: 'person', label: 'Person', value: query },
     { type: 'tag', label: 'Tag', value: query },
     { type: 'object', label: 'Object', value: query },
@@ -211,6 +238,8 @@ onMounted(async () => {
 });
 
 onUnmounted(() => {
+  ++countRevision;
+  if (countTimer) clearTimeout(countTimer);
   if (typingTimer) clearTimeout(typingTimer);
   uiStore.removeInputHandler(inputHandler);
   if (unlistenKeydown) {
@@ -236,26 +265,16 @@ const getChipClass = (type: string) => {
       return 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30';
     case 'text':
     case 'ocr':
-      return 'bg-purple-500/15 text-purple-700 dark:text-purple-300 border-purple-500/30';
+      return 'bg-sky-500/15 text-sky-700 dark:text-sky-300 border-sky-500/30';
     case 'raw':
     default:
       return 'bg-base-200 text-base-content border-base-content/20';
   }
 };
 
-const getChipIcon = (type: string) => {
-  switch (type) {
-    case 'person': return '🧑';
-    case 'tag': return '🏷️';
-    case 'object': return '🖼️';
-    case 'text':
-    case 'ocr': return '📝';
-    default: return '🔍';
-  }
-};
-
 const getChipLabel = (type: string) => {
   switch (type) {
+    case 'scope': return 'Match';
     case 'person': return 'Person';
     case 'tag': return 'Tag';
     case 'object': return 'Object';
@@ -310,9 +329,23 @@ const handleInput = () => {
 };
 
 const selectFacet = (option: FacetOption) => {
+  if (option.type === 'all') {
+    tokens.value = tokens.value.filter(token => !['scope', 'person', 'tag', 'object', 'scene', 'text', 'ocr'].includes(token.type));
+    showDropdown.value = false;
+    selectedIndex.value = -1;
+    emitSearchTokens();
+    return;
+  }
+  const type = option.type === 'text' ? 'ocr' : option.type;
+  const value = (option.value || inputValue.value).trim();
+  if (!value) return;
+  if (tokens.value.some(token => token.type === type && token.value === value)) {
+    showDropdown.value = false;
+    return;
+  }
   tokens.value.push({
-    type: option.type,
-    value: option.value,
+    type,
+    value,
   });
   inputValue.value = '';
   showDropdown.value = false;
@@ -329,7 +362,7 @@ const removeToken = (index: number) => {
   }
 };
 
-const emitSearchTokens = (commitScene = false) => {
+const emitSearchTokens = () => {
   if (typingTimer) clearTimeout(typingTimer);
   typingTimer = null;
   const payload: SearchToken[] = tokens.value.map(t => ({
@@ -337,13 +370,7 @@ const emitSearchTokens = (commitScene = false) => {
     value: t.value,
   }));
   const raw = inputValue.value.trim();
-  const scene = /^scene:\s*(.*)$/i.exec(raw);
-  if (scene && (!commitScene || !scene[1].trim())) return;
-  if (scene?.[1].trim()) {
-    payload.push({ type: 'scene', value: scene[1].trim() });
-    tokens.value = payload;
-    inputValue.value = '';
-  } else if (raw.length > 0 && !scene) {
+  if (raw.length > 0) {
     payload.push({
       type: 'raw',
       value: raw,
@@ -351,20 +378,19 @@ const emitSearchTokens = (commitScene = false) => {
   }
 
   emit('search-tokens', payload);
-  emit('update:modelValue', scene ? '' : raw);
+  emit('update:modelValue', raw);
   emit('search', payload);
   submitPlainSearch();
 };
 
 const handleSearchSubmit = () => {
-  if (/^scene:\s*$/i.test(inputValue.value.trim())) return;
   const now = Date.now();
   if (now - lastSubmitTime < 100) return;
   lastSubmitTime = now;
 
   showDropdown.value = false;
   selectedIndex.value = -1;
-  emitSearchTokens(true);
+  emitSearchTokens();
   searchInputRef.value?.blur();
   isFocused.value = false;
   uiStore.removeInputHandler(inputHandler);

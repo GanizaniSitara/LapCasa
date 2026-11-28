@@ -1,0 +1,46 @@
+Windows installer — preparation and acceptance
+
+The Windows x64 beta ships as a Microsoft Installer (.msi).
+
+Windows packaging explicitly selects Tauri's WiX MSI target. The fixed upgrade
+code in tauri.windows.conf.json belongs to LapCasa and must remain unchanged
+across versions. The application identifier remains com.lapcasa.dev so existing
+LapCasa settings and libraries remain available. No scheduled elevated update
+task is created. Signing and automatic updates are separate release work.
+
+The installer payload must use the exact reviewed production executable and
+required runtime DLLs, importer files, full third-party notices and disclosures.
+The MSI packaging helper supplies the four required release Visual C++ runtime
+DLLs beside the application, using the provisioned redistributable directory.
+Their full Microsoft terms and file hashes accompany the package. This does not
+change the system-wide Visual C++ installation. WebView2 remains managed by the
+standard installer prerequisite flow; missing-runtime paths need separate tests.
+Neither pretrained models nor FFmpeg/FFprobe binaries may be included. Models
+and optional media tools remain consent-managed downloads inside the app.
+Do not package a development build, mutable host configuration or personal data.
+
+Validate in the disposable Windows Insiders VM, running without a host console.
+Take a recoverable snapshot before installation. Record the actual guest Windows
+version, MSI product/package/upgrade codes, installer version, payload hashes,
+installation log and each outcome. Do not use the owner's Windows installation.
+
+Acceptance checklist:
+- Inspect MSI tables and extracted payload before execution: expected executable
+  and DLL hashes, shortcuts, Apps registration, upgrade identity, no bundled
+  models/tools or personal files, and no unexpected custom actions.
+- Fresh install by a normal Windows user: complete the supported elevation and
+  prerequisite flow; check Start-menu/Desktop shortcut behaviour and first launch.
+- Confirm the window appears, light default, new-library selection, JPEG browsing,
+  text search and missing-decoder placeholders in a mixed disposable library.
+- Review model/tool consent, download, cancellation, retry and thumbnail recovery.
+- Close/reopen: retain settings, library, downloaded packs and Not now choice.
+- Upgrade from the preceding MSI: one Apps entry, correct files/shortcuts, settings
+  and library retained, no downgrade or duplicate-product surprise.
+- Also test transition from the earlier portable installation. It is not a prior
+  MSI and must not be described as an MSI major-upgrade test.
+- Uninstall: remove app files, shortcuts and MSI registration; preserve user photos,
+  libraries and settings. Reinstall and verify retained data is usable.
+- Run the existing full application/visual gate without changing its baselines,
+  limits or timeouts, then review the installer and application visually.
+
+No acceptance item is passed merely because the MSI compiles or extracts.

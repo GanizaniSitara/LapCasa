@@ -14,7 +14,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use uuid::Uuid;
 use crate::t_storage;
 
 static APP_IDENTIFIER: OnceLock<String> = OnceLock::new();
@@ -41,6 +40,21 @@ pub struct AlbumState {
     #[serde(alias = "folder_path")]
     pub folder_path: String,
     pub selected: bool,
+    #[serde(default)]
+    pub position: Option<FolderPosition>,
+    #[serde(default)]
+    pub collapsed_folder_keys: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FolderPosition {
+    pub folder_path: String,
+    pub file_id: Option<i64>,
+    #[serde(default)]
+    pub selected_file_id: Option<i64>,
+    pub item_index: Option<i64>,
+    pub within: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -330,7 +344,7 @@ pub struct DestFolderState {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct IndexState {
     pub status: i32,
     #[serde(alias = "album_queue")]
@@ -399,6 +413,12 @@ pub struct Library {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     #[serde(default)]
+    pub external_app_paths: HashMap<PathBuf, PathBuf>,
+    #[serde(default)]
+    pub previous_storage_roots: Vec<PathBuf>,
+    #[serde(default)]
+    pub catalogue_initialized: bool,
+    #[serde(default)]
     pub debug: bool,
     #[serde(default)]
     pub process_library_in_background: bool,
@@ -426,6 +446,9 @@ impl Default for AppConfig {
     fn default() -> Self {
         let now = chrono::Utc::now().timestamp();
         Self {
+            external_app_paths: HashMap::new(),
+            previous_storage_roots: Vec::new(),
+            catalogue_initialized: false,
             debug: false,
             process_library_in_background: false,
             ai_scene_detection_enabled: false,
@@ -479,6 +502,29 @@ mod background_processing_tests {
     }
 }
 
+#[cfg(test)]
+mod folder_display_tests {
+    use super::AlbumState;
+
+    #[test]
+    fn folder_display_branches_default_open_and_roundtrip_without_changing_position() {
+        let mut album: AlbumState = serde_json::from_str(
+            r#"{"id":1,"folderId":2,"folderPath":"C:/Photos/Trips","selected":false,"position":{"folderPath":"C:/Photos/Trips","fileId":99,"selectedFileId":100,"itemIndex":5,"within":0.4}}"#,
+        ).unwrap();
+        assert!(album.collapsed_folder_keys.is_empty());
+        album.collapsed_folder_keys = vec!["1:C:/Photos".to_string()];
+        let saved = serde_json::to_value(&album).unwrap();
+        assert_eq!(saved["collapsedFolderKeys"][0], "1:C:/Photos");
+        let restored: AlbumState = serde_json::from_value(saved).unwrap();
+        assert_eq!(restored.collapsed_folder_keys, album.collapsed_folder_keys);
+        assert_eq!(restored.folder_path, "C:/Photos/Trips");
+        let position = restored.position.unwrap();
+        assert_eq!(position.file_id, Some(99));
+        assert_eq!(position.selected_file_id, Some(100));
+        assert_eq!(position.within, 0.4);
+    }
+}
+
 /// Get the AppData directory for app
 pub fn get_app_data_dir() -> Result<PathBuf, String> {
     let app_dir_name = get_app_data_folder_name();
@@ -526,6 +572,39 @@ pub fn get_config_file_path() -> Result<PathBuf, String> {
     fs::create_dir_all(&app_dir)
         .map_err(|e| format!("Failed to create AppData directory: {}", e))?;
     Ok(app_dir.join("app-config.json"))
+}
+
+static CURRENT_DB_PATH: std::sync::RwLock<Option<String>> = std::sync::RwLock::new(None);
+
+pub(crate) fn invalidate_db_path() {
+    *CURRENT_DB_PATH.write().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+pub(crate) fn resolved_db_path() -> Result<String, String> {
+    cached_db_path(&CURRENT_DB_PATH, || crate::t_storage::resolve_current_db(&load_app_config_locked()?))
+}
+
+fn cached_db_path(cache: &std::sync::RwLock<Option<String>>, resolve: impl FnOnce() -> Result<String, String>) -> Result<String, String> {
+    if let Some(path) = cache.read().unwrap_or_else(|e| e.into_inner()).clone() {
+        return Ok(path);
+    }
+    // Serialize a cache miss with config writes so an old read cannot repopulate after a save.
+    let _guard = config_io_lock().lock().map_err(|_| "Config lock poisoned".to_string())?;
+    if let Some(path) = cache.read().unwrap_or_else(|e| e.into_inner()).clone() {
+        return Ok(path);
+    }
+    let path = resolve()?;
+    *cache.write().unwrap_or_else(|e| e.into_inner()) = Some(path.clone());
+    Ok(path)
+}
+
+#[test]
+fn cached_db_path_reads_config_only_after_invalidation() {
+    let cache = std::sync::RwLock::new(None);
+    assert_eq!(cached_db_path(&cache, || Ok("first.db".into())).unwrap(), "first.db");
+    assert_eq!(cached_db_path(&cache, || panic!("unexpected config read")).unwrap(), "first.db");
+    *cache.write().unwrap() = None;
+    assert_eq!(cached_db_path(&cache, || Ok("moved.db".into())).unwrap(), "moved.db");
 }
 
 /// Load app config from file, create default if not exists
@@ -576,30 +655,27 @@ fn load_app_config_locked() -> Result<AppConfig, String> {
                 save_app_config_locked(&recovered)?;
                 Ok(recovered)
             }
-            Err(recover_err) => {
-                eprintln!(
-                    "{}{} Failed to recover from library DB files: {}. Falling back to default config.",
-                    parse_msg, backup_msg, recover_err
-                );
-                let config = AppConfig::default();
-                save_app_config_locked(&config)?;
-                Ok(config)
-            }
+            Err(recover_err) => Err(format!("{parse_msg}{backup_msg} Catalogue recovery needs a backup: {recover_err}. No empty catalogue was created.")),
         }
     } else {
-        // Create default config
-        let config = AppConfig::default();
+        // A lost config must not hide a pre-existing catalogue behind an empty default.
+        let has_database = fs::read_dir(get_libraries_dir()?).map_err(|e| e.to_string())?
+            .filter_map(|e| e.ok()).any(|e| e.path().extension().is_some_and(|x| x == "db"));
+        let config = if has_database { recover_app_config_from_library_dbs()? } else { AppConfig::default() };
         save_app_config_locked(&config)?;
         Ok(config)
     }
 }
 
 /// Save app config to file
-pub fn save_app_config(config: &AppConfig) -> Result<(), String> {
+pub fn update_app_config<T>(mutate: impl FnOnce(&mut AppConfig) -> Result<T, String>) -> Result<T, String> {
     let _guard = config_io_lock()
         .lock()
         .map_err(|_| "Config lock poisoned".to_string())?;
-    save_app_config_locked(config)
+    let mut config = load_app_config_locked()?;
+    let result = mutate(&mut config)?;
+    save_app_config_locked(&config)?;
+    Ok(result)
 }
 
 fn save_app_config_locked(config: &AppConfig) -> Result<(), String> {
@@ -608,6 +684,7 @@ fn save_app_config_locked(config: &AppConfig) -> Result<(), String> {
         .map_err(|e| format!("Failed to serialize config: {}", e))?;
     write_atomic(&config_path, &content)
         .map_err(|e| format!("Failed to write config file: {}", e))?;
+    invalidate_db_path();
     Ok(())
 }
 
@@ -689,8 +766,7 @@ fn backup_corrupt_config(path: &Path) -> Result<PathBuf, String> {
         .map_err(|e| format!("Failed to get timestamp: {}", e))?
         .as_secs();
     let backup_path = parent.join(format!("{}-corrupt-{}.json", stem, stamp));
-    fs::rename(path, &backup_path)
-        .or_else(|_| fs::copy(path, &backup_path).map(|_| ()))
+    fs::copy(path, &backup_path)
         .map_err(|e| format!("Failed to backup corrupted config file: {}", e))?;
     Ok(backup_path)
 }
@@ -747,6 +823,9 @@ fn recover_app_config_from_library_dbs() -> Result<AppConfig, String> {
     if libraries.is_empty() {
         return Err("No library database files found".to_string());
     }
+    if libraries.len() > 1 {
+        return Err("Several legacy catalogues exist but the active catalogue is unknown. Their database files have been preserved.".into());
+    }
 
     libraries.sort_by(|a, b| a.created_at.cmp(&b.created_at));
 
@@ -757,6 +836,9 @@ fn recover_app_config_from_library_dbs() -> Result<AppConfig, String> {
     };
 
     Ok(AppConfig {
+        external_app_paths: HashMap::new(),
+        previous_storage_roots: Vec::new(),
+        catalogue_initialized: false,
         debug: false,
         process_library_in_background: false,
         ai_scene_detection_enabled: false,
@@ -768,117 +850,6 @@ fn recover_app_config_from_library_dbs() -> Result<AppConfig, String> {
         current_library_id,
         libraries,
     })
-}
-
-/// Add a new library
-pub fn add_library(name: &str) -> Result<Library, String> {
-    let mut config = load_app_config()?;
-
-    // Check for duplicate names
-    if config.libraries.iter().any(|l| l.name == name) {
-        return Err("Library name already exists".to_string());
-    }
-
-    // Generate unique ID
-    let id = Uuid::new_v4().to_string();
-    let now = chrono::Utc::now().timestamp();
-
-    let library = Library {
-        id: id.clone(),
-        name: name.to_string(),
-        created_at: now,
-
-        state: LibraryState::default(),
-        hidden: false,
-    };
-
-    config.libraries.push(library.clone());
-    save_app_config(&config)?;
-
-    Ok(library)
-}
-
-/// Edit library name
-pub fn edit_library(id: &str, new_name: &str) -> Result<(), String> {
-    let mut config = load_app_config()?;
-
-    // Check for duplicate names (excluding current library)
-    if config
-        .libraries
-        .iter()
-        .any(|l| l.name == new_name && l.id != id)
-    {
-        return Err("Library name already exists".to_string());
-    }
-
-    // Find and update the library
-    if let Some(lib) = config.libraries.iter_mut().find(|l| l.id == id) {
-        lib.name = new_name.to_string();
-        save_app_config(&config)?;
-        Ok(())
-    } else {
-        Err("Library not found".to_string())
-    }
-}
-
-/// Remove a library (also deletes the database file)
-pub fn remove_library(id: &str) -> Result<(), String> {
-    let mut config = load_app_config()?;
-
-    // Cannot remove the only remaining library
-    if config.libraries.len() <= 1 {
-        return Err("Cannot remove the last library".to_string());
-    }
-
-    // Find and remove the library
-    let original_len = config.libraries.len();
-    config.libraries.retain(|l| l.id != id);
-
-    if config.libraries.len() == original_len {
-        return Err("Library not found".to_string());
-    }
-
-    // If removing current library, switch to first available
-    if config.current_library_id == id {
-        config.current_library_id = config.libraries[0].id.clone();
-    }
-
-    save_app_config(&config)?;
-
-    // Delete the database file and SQLite WAL/SHM companion files
-    let db_path = t_storage::get_library_db_path(id)?;
-    let db = std::path::Path::new(&db_path);
-    for path in [
-        db.to_path_buf(),
-        db.with_extension("db-wal"),
-        db.with_extension("db-shm"),
-    ] {
-        if path.exists() {
-            let _ = fs::remove_file(&path);
-        }
-    }
-
-    let thumb_cache_dir = get_app_cache_dir()?.join(id);
-    if thumb_cache_dir.exists() {
-        let _ = fs::remove_dir_all(&thumb_cache_dir);
-    }
-
-    Ok(())
-}
-
-/// Switch to a different library
-pub fn switch_library(id: &str) -> Result<(), String> {
-    let mut config = load_app_config()?;
-
-    // Verify library exists
-    if !config.libraries.iter().any(|l| l.id == id) {
-        return Err("Library not found".to_string());
-    }
-
-    config.current_library_id = id.to_string();
-    save_app_config(&config)?;
-
-    Ok(())
 }
 
 /// Get library info
@@ -955,15 +926,12 @@ fn get_thumb_cache_size(library_id: &str) -> i64 {
 
 /// Save library state
 pub fn save_library_state(id: &str, state: LibraryState) -> Result<(), String> {
-    let mut config = load_app_config()?;
-
-    if let Some(lib) = config.libraries.iter_mut().find(|l| l.id == id) {
+    update_app_config(|config| {
+        let lib = config.libraries.iter_mut().find(|l| l.id == id)
+            .ok_or("Library not found")?;
         lib.state = state;
-        save_app_config(&config)?;
         Ok(())
-    } else {
-        Err("Library not found".to_string())
-    }
+    })
 }
 
 /// Get library state
@@ -986,53 +954,4 @@ pub fn get_current_library_state() -> Result<LibraryState, String> {
         .find(|lib| lib.id == config.current_library_id)
         .map(|lib| lib.state.clone())
         .ok_or_else(|| "Library not found".to_string())
-}
-
-/// Hide/Show a library
-pub fn hide_library(id: &str, hidden: bool) -> Result<(), String> {
-    let mut config = load_app_config()?;
-
-    // Cannot hide the current library
-    // if config.current_library_id == id && hidden {
-    //     return Err("Cannot hide the current library".to_string());
-    // }
-
-    if let Some(lib) = config.libraries.iter_mut().find(|l| l.id == id) {
-        lib.hidden = hidden;
-        save_app_config(&config)?;
-        Ok(())
-    } else {
-        Err("Library not found".to_string())
-    }
-}
-
-/// Reorder libraries
-pub fn reorder_libraries(ids: Vec<String>) -> Result<(), String> {
-    let mut config = load_app_config()?;
-
-    // Create a map for quick lookup
-    let mut lib_map: std::collections::HashMap<String, Library> = config
-        .libraries
-        .drain(..)
-        .map(|l| (l.id.clone(), l))
-        .collect();
-
-    let mut new_libraries = Vec::new();
-
-    // Rebuild the list based on the new order
-    for id in ids {
-        if let Some(lib) = lib_map.remove(&id) {
-            new_libraries.push(lib);
-        }
-    }
-
-    // Append any remaining libraries (shouldn't happen if frontend is correct, but safe fallback)
-    for (_, lib) in lib_map {
-        new_libraries.push(lib);
-    }
-
-    config.libraries = new_libraries;
-    save_app_config(&config)?;
-
-    Ok(())
 }

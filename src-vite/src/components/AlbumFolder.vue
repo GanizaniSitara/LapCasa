@@ -17,13 +17,26 @@
         :data-file-drop-path="unavailable ? undefined : child.path"
         :data-file-drop-album-id="unavailable ? undefined : albumId"
         :class="folderClass(child)"
-        :style="flat ? { paddingLeft: `calc(0.25rem + ${flatDepth * 0.5}ch)` } : undefined"
+        :style="flat ? { paddingLeft: `calc(0.25rem + ${flatDepth * (flatTree ? 2 : 0.5)}ch)` } : undefined"
         @click="clickFolder(albumId, child)"
         @dblclick="!isFolderFiltering && expandFolder(child)"
         @contextmenu.prevent.stop="(e: MouseEvent) => handleFolderContextMenu(child, e)"
         @mouseenter="hoveredFolderPath = child.path; prefetchOnHover(child.path)"
         @mouseleave="hoveredFolderPath === child.path && (hoveredFolderPath = ''); cancelHoverPrefetch()"
       >
+        <button
+          v-if="flatCollapsible && flatTree"
+          type="button"
+          data-folder-branch-toggle="true"
+          :aria-label="`${flatExpanded ? 'Collapse' : 'Expand'} ${child.name}`"
+          :aria-expanded="flatHasChildren ? flatExpanded : undefined"
+          :disabled="!flatHasChildren || flatFiltering"
+          :class="['w-4 h-4 shrink-0', flatHasChildren ? 'cursor-pointer' : 'invisible']"
+          @click.stop="emit('flatToggle')"
+          @dblclick.stop
+        >
+          <IconRight :class="['p-0.5 w-4 h-4', flatExpanded ? 'rotate-90' : '']" />
+        </button>
         <IconRight
           v-if="!flat"
           :class="[
@@ -35,7 +48,7 @@
           ]"
           @click.stop="!isFolderFiltering && expandFolder(child)"
         />
-        <component v-if="!flat" :is="child.is_excluded_from_search ? IconFolderOff : IconFolder" class="p-0.5 w-4 h-4 shrink-0 mr-1" />
+        <component v-if="!flat || flatTree" :is="child.is_excluded_from_search ? IconFolderOff : IconFolder" class="p-0.5 w-4 h-4 shrink-0 mr-1" />
 
         <!-- name -->
         <input v-if="isCreatingFolder && creatingFolderPath === child.path"
@@ -203,10 +216,15 @@ const props = withDefaults(defineProps<{
   filterVisiblePaths?: string[];
   filterMatchedPaths?: string[];
   unavailable?: boolean;
-  // Picasa flat Folders list: one row, no expand arrow, no folder icon, "Name (count)".
+  // Virtualised sidebar row; child visibility is owned by FlatFolderList.
   flat?: boolean;
   // Flat list: how deep the folder sits below its top-level folder (indent only).
   flatDepth?: number;
+  flatTree?: boolean;
+  flatCollapsible?: boolean;
+  flatHasChildren?: boolean;
+  flatExpanded?: boolean;
+  flatFiltering?: boolean;
 }>(), {
   treeRoot: true,
   flat: false,
@@ -219,6 +237,7 @@ const emit = defineEmits<{
   rootRenamed: [payload: { albumId: number; newPath: string }];
   folderFavoriteChanged: [];
   folderPathChanged: [];
+  flatToggle: [];
 }>();
 
 // Inject selection context from AlbumList
@@ -267,6 +286,7 @@ const folderClass = (folder: Folder) => {
 const shouldShowFilteredChildren = (folder: Folder) =>
   Boolean(folder.children?.some(child => visibleFolderPaths.value.has(child.path)));
 const shouldRenderChildren = (folder: Folder) => {
+  if (props.flat) return false;
   if (folder.id === 0 || folder.is_excluded_from_search) return false;
   return isFolderFiltering.value ? shouldShowFilteredChildren(folder) : Boolean(folder.is_expanded);
 };
@@ -340,6 +360,11 @@ const getMenuItemsForFolder = async (folder: any) => {
     folder.faces_excluded = await getFolderFacesExcluded(folder.path);
   }
   return [
+    ...(props.flatCollapsible && !props.flatTree && props.flatHasChildren ? [{
+      label: props.flatExpanded ? 'Collapse folder' : 'Expand folder',
+      disabled: props.flatFiltering,
+      action: () => emit('flatToggle'),
+    }] : []),
     {
       label: folder?.is_favorite ? localeMsg.value.menu.meta.unfavorite : localeMsg.value.menu.meta.favorite,
       icon: folder?.is_favorite ? IconHeartFilled : IconHeart,
@@ -569,6 +594,10 @@ const refreshSubfolders = async (folder: Folder) => {
 
 /// click expand icon to toggle folder expansion
 const expandFolder = async (folder: any, forceRefresh = false) => {
+  if (props.flatCollapsible) {
+    if (!props.flatFiltering && props.flatHasChildren) emit('flatToggle');
+    return;
+  }
   if (folder.is_excluded_from_search) return;
   if (!forceRefresh && folder.has_subfolders === false) return;
   folder.is_expanded = forceRefresh ? true : !folder.is_expanded;

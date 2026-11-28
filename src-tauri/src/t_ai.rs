@@ -19,6 +19,16 @@ use std::{
 use tauri::{AppHandle, Manager};
 use tokenizers::Tokenizer;
 
+static RUNTIME_NOTICE: Mutex<Option<String>> = Mutex::new(None);
+
+pub(crate) fn set_runtime_notice(message: Option<String>) {
+    *RUNTIME_NOTICE.lock().unwrap_or_else(|e| e.into_inner()) = message;
+}
+
+pub(crate) fn runtime_notice() -> Option<String> {
+    RUNTIME_NOTICE.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
 pub struct AiEngine {
     text_model: Option<Session>,
     vision_model: Option<Session>,
@@ -48,6 +58,13 @@ impl ImageSearchTextModel {
 pub struct ImageSearchModelStatus {
     pub active_model: i64,
     pub multilingual_available: bool,
+}
+
+// The single supported search model is independent of engine load and inference.
+impl Default for ImageSearchModelStatus {
+    fn default() -> Self {
+        Self { active_model: ImageSearchTextModel::Default.as_i64(), multilingual_available: false }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -86,6 +103,7 @@ impl AiEngine {
             self.set_text_model(app, ImageSearchTextModel::Default)?;
         }
 
+        set_runtime_notice(None);
         println!("AI Models Loaded Successfully!");
         Ok(())
     }
@@ -132,10 +150,7 @@ impl AiEngine {
     }
 
     pub fn model_status(&self, _app: &AppHandle) -> ImageSearchModelStatus {
-        ImageSearchModelStatus {
-            active_model: self.text_model_kind.as_i64(),
-            multilingual_available: false,
-        }
+        ImageSearchModelStatus::default()
     }
 
     pub fn set_text_model(

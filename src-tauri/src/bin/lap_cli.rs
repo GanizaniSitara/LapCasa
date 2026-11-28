@@ -360,10 +360,15 @@ lap-cli search --people-list [QUERY] [--db PATH] [--limit 100]
 lap-cli cameras [QUERY] [--by-year] [--db PATH] [--limit 50]
 lap-cli search --cameras [QUERY] [--by-year]
 Photo filters: --camera TEXT, --make TEXT, --model TEXT, --lens TEXT.
-Search output: --view (open Brave), --view-out PATH (HTML only), --show (activate app), --show-only-write (nonactivating handoff).
+--match person|tag|scene|object|ocr searches every query word within that source.
+Example: lap-cli search \"beach sunset\" --match scene --person Alice
+Repeat --match to require multiple sources. Without it, search stays broad.
+Search output: --view (open default browser), --view-out PATH (HTML only), --show (activate app), --show-only-write (nonactivating handoff).
 --people is an alias for the --person photo filter. People lists match names;
 photo_count counts distinct eligible photos, face_count counts their face rows.
 Filters combine with AND; repeat a filter or separate its values with commas.
+Scene, object, tag and OCR filters match all their words within that source.
+Person names, folder paths and equipment filters retain their complete value.
 Dates accept Unix seconds or YYYY / YYYY-MM / YYYY-MM-DD (UTC, inclusive whole-period bounds).
 Four-digit unsigned numbers are years. Substring filters treat % and _ literally.
 Plain words match across fields; dates also match dated folders when capture metadata is wrong.
@@ -417,19 +422,7 @@ fn contact_sheet(result: &serde_json::Value) -> Result<String,String> {
 }
 
 fn launch_search_view(path: &std::path::Path) -> Result<(),String> {
-    let url = file_url(path)?;
-    #[cfg(windows)] {
-        use std::os::windows::process::CommandExt;
-        // WMI starts the explicitly requested browser outside an agent's hidden
-        // desktop. The helper itself never creates a console window.
-        let line = format!("\"C:\\Program Files\\BraveSoftware\\Brave-Browser\\Application\\brave.exe\" --new-window \"{url}\"");
-        let script = format!("$result=Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{{CommandLine='{}'}}; if ($result.ReturnValue -ne 0) {{ exit 1 }}",line.replace('\'',"''"));
-        let output = std::process::Command::new("powershell.exe").args(["-NoProfile","-NonInteractive","-Command",&script]).creation_flags(0x08000000).output().map_err(|e| e.to_string())?;
-        if !output.status.success() { return Err(format!("Could not open Brave: {}",String::from_utf8_lossy(&output.stderr))); }
-        Ok(())
-    }
-    #[cfg(not(windows))]
-    std::process::Command::new("brave").args(["--new-window",&url]).spawn().map(|_| ()).map_err(|e| e.to_string())
+    opener::open(file_url(path)?).map_err(|e| format!("Cannot open search results: {e}"))
 }
 
 fn write_search_handoff(directory: &std::path::Path, options: &SearchOptions, result: &serde_json::Value) -> Result<(),String> {
@@ -479,11 +472,15 @@ fn run_search(args: &[String], command: &str) -> Result<(),String> {
         let vector = options.clip.as_deref().map(|query| {
             // Search must work from any shell, including a directory containing
             // only the OCR models used by older CLI commands.
-            let models = env::current_exe().map_err(|e| e.to_string())?.with_file_name("models");
+            let bundled = env::current_exe().map_err(|e| e.to_string())?.with_file_name("models");
+            let models = lap_casa::t_models::resolve("search", &bundled);
             lap_casa::t_advanced_ai::encode_clip_text_query(&models,query)
         }).transpose()?;
-        if options.clip.is_none() && !options.query.is_empty() {
-            let models = env::current_exe().map_err(|e| e.to_string())?.with_file_name("models");
+        if options.filters.iter().any(|(kind,_)| kind == "match") {
+            category_results(&tx, &options)?
+        } else if options.clip.is_none() && !options.query.is_empty() {
+            let bundled = env::current_exe().map_err(|e| e.to_string())?.with_file_name("models");
+            let models = lap_casa::t_models::resolve("search", &bundled);
             plain_search_results(&tx,&options,&models)?
         } else { search_results(&tx,&options,vector.as_deref())? }
     };
@@ -755,6 +752,64 @@ fn run_bulk(command: &str, args: &[String]) -> Result<(), String> {
 
 #[cfg(test)]
 mod search_tests {
+    #[test]
+    fn selected_category_values_refine_independently_of_description_words() {
+        let conn = fixture();
+        assert_eq!(ids(&search_results(&conn, &options(&["--tag", "Vacation Receipt"]), None).unwrap()), vec![2]);
+        assert_eq!(ids(&search_results(&conn, &options(&["--ocr", "AB12 Ticket"]), None).unwrap()), vec![1]);
+        assert_eq!(ids(&search_results(&conn, &options(&["park", "--person", "Alice"]), None).unwrap()), vec![2]);
+        assert!(ids(&search_results(&conn, &options(&["--scene", "beach Prague"]), None).unwrap()).is_empty(), "a place guess must not satisfy a scene word");
+    }
+    #[test]
+    fn search_explains_eric_camera_person_ocr_and_mixed_word_sources() {
+        let conn = fixture();
+        conn.execute_batch("UPDATE afiles SET e_make='Sony Ericsson',e_model=NULL,name='DSC00157.JPG' WHERE id=1;
+            UPDATE persons SET name='Eric' WHERE id=20;
+            UPDATE afiles SET ocr_text='Hello Eric' WHERE id=5;").unwrap();
+        let opts = options(&["ERIC"]);
+        let matches = plain_text_ids(&conn,&opts).unwrap();
+        let reasons = text_match_reasons(&conn,&opts,&matches).unwrap();
+        assert!(requires_camera_match(&reasons[&1]));
+        assert_eq!(reasons[&1][0].field,"Camera make");
+        assert_eq!(reasons[&1][0].value,"Sony Ericsson");
+        assert!(!requires_camera_match(&reasons[&2]));
+        assert!(reasons[&2].iter().any(|r| r.source=="person" && r.value=="Eric"));
+        assert!(!requires_camera_match(&reasons[&5]));
+        assert!(reasons[&5].iter().any(|r| r.source=="ocr" && r.value=="Hello Eric"));
+        conn.execute("UPDATE afiles SET comments='Eric' WHERE id=1",[]).unwrap();
+        let reasons = text_match_reasons(&conn,&opts,&[1]).unwrap();
+        assert!(!requires_camera_match(&reasons[&1]),"an independent comment match must remain ordinary text");
+        let reasons = text_match_reasons(&conn,&options(&["Eric Sony"]),&[1]).unwrap();
+        assert!(requires_camera_match(&reasons[&1]),"Sony is satisfied only by camera metadata");
+    }
+
+    #[test]
+    fn search_reason_snippets_preserve_unicode_and_the_matching_text() {
+        let conn=fixture();
+        let text=format!("{} Eric {}", "é".repeat(250), "ü".repeat(250));
+        conn.execute("UPDATE afiles SET ocr_text=?1 WHERE id=1",[text]).unwrap();
+        let reasons=text_match_reasons(&conn,&options(&["Eric"]),&[1]).unwrap();
+        let ocr=reasons[&1].iter().find(|r|r.source=="ocr").unwrap();
+        assert!(ocr.value.contains("Eric"));
+        assert!(ocr.value.chars().count()<=182);
+        assert!(text_match_reasons(&conn,&options(&[]),&[1]).unwrap().is_empty());
+    }
+    #[test]
+    fn category_filters_match_each_word_and_combine_with_explicit_filters() {
+        let conn = fixture();
+        conn.execute_batch("UPDATE afiles SET ai_tags='scene: beach, sunset', ocr_text='sunset at the beach' WHERE id=1;
+            UPDATE afiles SET ai_tags='scene: park, place: beach sunset' WHERE id=2;").unwrap();
+        let scope = options(&["beach sunset", "--match", "scene"]);
+        assert_eq!(ids(&search_results(&conn, &scope, None).unwrap()), vec![1]);
+        let mut gui = options(&["beach sunset"]);
+        gui.filters.push(("match".into(), "scene".into()));
+        assert_eq!(ids(&search_results(&conn, &gui, None).unwrap()), ids(&search_results(&conn, &scope, None).unwrap()));
+        assert_eq!(ids(&search_results(&conn, &options(&["beach sunset", "--match", "scene", "--match", "ocr"]), None).unwrap()), vec![1]);
+        assert!(ids(&search_results(&conn, &options(&["beach sunset", "--match", "scene", "--folder", "not-present"]), None).unwrap()).is_empty());
+        assert!(SearchOptions::parse(&["--match".into(), "bogus".into()]).is_err());
+        assert!(SearchOptions::parse(&["--match".into(), "scene".into(), "--clip".into(), "beach".into()]).is_err());
+        assert!(ids(&search_results(&conn, &options(&["--match", "scene"]), None).unwrap()).is_empty());
+    }
     use super::*;
 
     fn options(args: &[&str]) -> SearchOptions { SearchOptions::parse(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap() }

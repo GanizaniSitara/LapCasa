@@ -11,9 +11,9 @@
  */
 #[cfg(target_os = "linux")]
 use once_cell::sync::OnceCell;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 #[cfg(target_os = "linux")]
@@ -35,8 +35,9 @@ pub fn init_video_http_server() {
             }
         };
 
+        let token = uuid::Uuid::new_v4();
         let base_url = match listener.local_addr() {
-            Ok(addr) => format!("http://127.0.0.1:{}", addr.port()),
+            Ok(addr) => format!("http://{addr}/{token}"),
             Err(_) => {
                 let _ = tx.send(None);
                 return;
@@ -49,7 +50,7 @@ pub fn init_video_http_server() {
                 continue;
             };
             tauri::async_runtime::spawn(async move {
-                let _ = handle_video_http_connection(stream).await;
+                let _ = handle_video_http_connection(stream, token).await;
             });
         }
     });
@@ -74,7 +75,7 @@ pub fn make_video_stream_url(file_path: &str) -> Result<String, String> {
     Ok(format!("{}/video?path={}", base_url, encoded))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 fn parse_http_range(range_header: &str, file_size: u64) -> Option<(u64, u64)> {
     let range = range_header
         .strip_prefix("bytes=")?
@@ -114,7 +115,7 @@ fn parse_http_range(range_header: &str, file_size: u64) -> Option<(u64, u64)> {
     Some((start, end))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 fn video_content_type(file_path: &str) -> &'static str {
     match std::path::Path::new(file_path)
         .extension()
@@ -131,7 +132,7 @@ fn video_content_type(file_path: &str) -> &'static str {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 async fn write_http_headers(
     stream: &mut tokio::net::TcpStream,
     status: &str,
@@ -149,12 +150,17 @@ async fn write_http_headers(
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
-async fn handle_video_http_connection(mut stream: tokio::net::TcpStream) -> std::io::Result<()> {
+#[cfg(any(target_os = "linux", test))]
+async fn handle_video_http_connection(mut stream: tokio::net::TcpStream, token: uuid::Uuid) -> std::io::Result<()> {
     let mut buf = vec![0u8; 16 * 1024];
-    let n = stream.read(&mut buf).await?;
-    if n == 0 {
-        return Ok(());
+    let mut n = 0;
+    while !buf[..n].windows(4).any(|end| end == b"\r\n\r\n") {
+        if n == buf.len() {
+            return write_http_headers(&mut stream, "431 Request Header Fields Too Large", &[]).await;
+        }
+        let count = stream.read(&mut buf[n..]).await?;
+        if count == 0 { return Ok(()); }
+        n += count;
     }
     let request = String::from_utf8_lossy(&buf[..n]);
     let mut lines = request.split("\r\n");
@@ -165,12 +171,25 @@ async fn handle_video_http_connection(mut stream: tokio::net::TcpStream) -> std:
     let method = request_parts.next().unwrap_or("");
     let target = request_parts.next().unwrap_or("");
 
+    let expected_host = stream.local_addr()?.to_string();
+    let mut hosts = lines.clone().take_while(|line| !line.is_empty())
+        .filter_map(|line| line.split_once(':'))
+        .filter(|(name, _)| name.eq_ignore_ascii_case("host"));
+    let prefix = format!("/{token}/video?path=");
+    let Some(path_query) = target.strip_prefix(&prefix) else {
+        return write_http_headers(&mut stream, "404 Not Found", &[("Content-Length", "0".into())]).await;
+    };
+    if hosts.next().map(|(_, v)| v.trim()) != Some(expected_host.as_str())
+        || hosts.next().is_some() {
+        return write_http_headers(&mut stream, "403 Forbidden", &[("Content-Length", "0".into())]).await;
+    }
+
     if method == "OPTIONS" {
         return write_http_headers(
             &mut stream,
             "204 No Content",
             &[
-                ("Access-Control-Allow-Origin", "*".to_string()),
+                ("Access-Control-Allow-Origin", "tauri://localhost".to_string()),
                 (
                     "Access-Control-Allow-Methods",
                     "GET, HEAD, OPTIONS".to_string(),
@@ -193,15 +212,6 @@ async fn handle_video_http_connection(mut stream: tokio::net::TcpStream) -> std:
         )
         .await;
     }
-
-    let Some(path_query) = target.strip_prefix("/video?path=") else {
-        return write_http_headers(
-            &mut stream,
-            "404 Not Found",
-            &[("Content-Length", "0".to_string())],
-        )
-        .await;
-    };
 
     let encoded_path = path_query.split('&').next().unwrap_or("");
     let Ok(path_bytes) = URL_SAFE_NO_PAD.decode(encoded_path) else {
@@ -255,7 +265,7 @@ async fn handle_video_http_connection(mut stream: tokio::net::TcpStream) -> std:
                 &mut stream,
                 "416 Range Not Satisfiable",
                 &[
-                    ("Access-Control-Allow-Origin", "*".to_string()),
+                    ("Access-Control-Allow-Origin", "tauri://localhost".to_string()),
                     ("Accept-Ranges", "bytes".to_string()),
                     ("Content-Range", format!("bytes */{}", file_size)),
                     ("Content-Length", "0".to_string()),
@@ -270,7 +280,7 @@ async fn handle_video_http_connection(mut stream: tokio::net::TcpStream) -> std:
             "206 Partial Content",
             &[
                 ("Content-Type", content_type),
-                ("Access-Control-Allow-Origin", "*".to_string()),
+                ("Access-Control-Allow-Origin", "tauri://localhost".to_string()),
                 ("Accept-Ranges", "bytes".to_string()),
                 (
                     "Content-Range",
@@ -296,7 +306,7 @@ async fn handle_video_http_connection(mut stream: tokio::net::TcpStream) -> std:
         "200 OK",
         &[
             ("Content-Type", content_type),
-            ("Access-Control-Allow-Origin", "*".to_string()),
+            ("Access-Control-Allow-Origin", "tauri://localhost".to_string()),
             ("Accept-Ranges", "bytes".to_string()),
             ("Content-Length", file_size.to_string()),
             ("Cache-Control", "no-store".to_string()),
@@ -310,4 +320,33 @@ async fn handle_video_http_connection(mut stream: tokio::net::TcpStream) -> std:
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn authorized_range_uses_the_application_origin() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("sample.mp4");
+        std::fs::write(&file, b"sample").unwrap();
+        let encoded = URL_SAFE_NO_PAD.encode(file.to_str().unwrap());
+        let token = uuid::Uuid::new_v4();
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            handle_video_http_connection(stream, token).await.unwrap();
+        });
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let request = format!("GET /{token}/video?path={encoded} HTTP/1.1\r\nHost: {addr}\r\nRange: bytes=1-3\r\n\r\n");
+        client.write_all(request.as_bytes()).await.unwrap();
+        let mut response = String::new();
+        client.read_to_string(&mut response).await.unwrap();
+        server.await.unwrap();
+        assert!(response.starts_with("HTTP/1.1 206"));
+        assert!(response.contains("Access-Control-Allow-Origin: tauri://localhost\r\n"));
+        assert!(response.ends_with("\r\n\r\namp"));
+    }
 }

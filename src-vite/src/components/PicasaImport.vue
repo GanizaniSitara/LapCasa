@@ -3,6 +3,7 @@
     <summary class="cursor-pointer text-sm font-medium py-1">Import people from Picasa</summary>
     <div class="space-y-3 pt-3 text-sm">
       <p class="text-base-content/60">Bring Picasa's saved names and face labels into this library. Photos and existing labels are preserved.</p>
+      <p v-if="interpreter" class="text-xs break-all">Python interpreter · {{ interpreter }}</p>
       <p v-if="unavailable" role="alert" class="text-warning">{{ unavailable }}</p>
       <fieldset :disabled="busy || !!unavailable" class="space-y-3">
         <div>
@@ -75,6 +76,7 @@ import { config } from '@/common/config';
 
 type Mapping = { id: string; source: string; target: string };
 const contacts = ref('');
+const interpreter = ref('');
 const mappings = ref<Mapping[]>([]);
 const targetRoots = ref<string[]>([]);
 const unavailable = ref('');
@@ -108,6 +110,7 @@ async function onToggle(event: Event) {
   busy.value = true;
   try {
     const defaults: any = await invoke('picasa_import_defaults');
+    interpreter.value = defaults.interpreter || '';
     contacts.value = defaults.contacts;
     targetRoots.value = defaults.targetRoots;
     unavailable.value = defaults.unavailable || '';

@@ -26,6 +26,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
 use std::time::UNIX_EPOCH;
+#[cfg(test)]
 use uuid::Uuid;
 use walkdir::WalkDir;
 
@@ -137,6 +138,7 @@ pub fn get_image_dimensions(file_path: &str) -> Result<(u32, u32), String> {
             if metadata.width > 0 && metadata.height > 0 {
                 return Ok((metadata.width, metadata.height));
             }
+            if !crate::t_video::tools_available() { return Ok((0, 0)); }
         }
     }
 
@@ -1022,6 +1024,8 @@ pub struct EditParams {
     pub(crate) auto_enhance: Option<bool>,
     #[serde(rename = "autoEnhancePreset", default)]
     pub(crate) auto_enhance_preset: Option<u8>,
+    #[serde(rename = "luckyDenoise", default)]
+    pub(crate) lucky_denoise: bool,
     #[serde(rename = "redEye", default)]
     red_eye: bool,
     #[serde(rename = "sourceFileId", default)]
@@ -1066,7 +1070,8 @@ pub fn export_requires_confirmation(params: &EditParams) -> bool {
 pub async fn edit_image(params: EditParams) -> bool {
     if let Ok(img) = get_edited_image(&params).await {
         let path = Path::new(&params.dest_file_path);
-        if path == Path::new(&params.source_file_path)
+        let source = Path::new(&params.source_file_path);
+        if (source == path || same_file::is_same_file(source, path).unwrap_or(false))
             && ensure_picasaoriginals_backup(path).is_err() {
             return false;
         }
@@ -1076,91 +1081,32 @@ pub async fn edit_image(params: EditParams) -> bool {
             _ => image::ImageFormat::Jpeg,
         };
 
-        // Snapshot original metadata before overwriting the file.
-        // For overwrite (source == dest) we must copy the original to a
-        // temp location first — once we File::create the destination the
-        // original EXIF is gone. For save-as-new the source is untouched.
-        let metadata_backup_path = if format == image::ImageFormat::Jpeg
-            || format == image::ImageFormat::WebP
-        {
-            match prepare_metadata_backup_path(&params.source_file_path, &params.dest_file_path) {
-                Ok(path) => path,
-                Err(_) => return false,
-            }
-        } else {
-            None
+        let directory = path.parent().unwrap_or_else(|| Path::new("."));
+        let suffix = match format {
+            image::ImageFormat::Png => ".png",
+            image::ImageFormat::WebP => ".webp",
+            _ => ".jpg",
         };
-
-        let metadata_source = metadata_backup_path
-            .as_ref()
-            .map(|p| p.as_path())
-            .unwrap_or_else(|| Path::new(&params.source_file_path));
-
-        let quality = params.quality.unwrap_or(80);
-        let save_ok = if format == image::ImageFormat::Jpeg {
-            if let Ok(file) = std::fs::File::create(path) {
-                let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(file, quality);
-                encoder.encode_image(&img).is_ok()
-            } else {
-                false
-            }
-        } else {
-            img.save_with_format(path, format).is_ok()
+        let Ok(mut temp) = tempfile::Builder::new().suffix(suffix).tempfile_in(directory) else {
+            return false;
         };
-
-        if !save_ok {
-            cleanup_metadata_backup(&metadata_backup_path);
+        let encoded = if format == image::ImageFormat::Jpeg {
+            image::codecs::jpeg::JpegEncoder::new_with_quality(temp.as_file_mut(), params.quality.unwrap_or(80))
+                .encode_image(&img)
+        } else {
+            img.write_to(temp.as_file_mut(), format)
+        };
+        if encoded.is_err() { return false; }
+        let temp = temp.into_temp_path();
+        if matches!(format, image::ImageFormat::Jpeg | image::ImageFormat::WebP)
+            && copy_metadata_to_output(source, &temp).is_err() {
             return false;
         }
-
-        if format == image::ImageFormat::Jpeg || format == image::ImageFormat::WebP {
-            if let Err(_) = copy_metadata_to_output(metadata_source, path) {
-                if metadata_backup_path.is_some() {
-                    let _ = fs::copy(metadata_source, path);
-                } else {
-                    let _ = fs::remove_file(path);
-                }
-                cleanup_metadata_backup(&metadata_backup_path);
-                return false;
-            }
-
-            cleanup_metadata_backup(&metadata_backup_path);
-        }
-
-        return true;
+        let synced = fs::OpenOptions::new().write(true).open(&temp)
+            .and_then(|file| file.sync_all()).is_ok();
+        return synced && temp.persist(path).is_ok();
     }
     false
-}
-
-fn prepare_metadata_backup_path(
-    source_file_path: &str,
-    dest_file_path: &str,
-) -> Result<Option<PathBuf>, String> {
-    if source_file_path != dest_file_path {
-        return Ok(None);
-    }
-
-    let source_path = Path::new(source_file_path);
-    let extension = source_path
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .unwrap_or("tmp");
-    let backup_path = std::env::temp_dir().join(format!(
-        "lap-edit-metadata-{}.{}",
-        Uuid::new_v4(),
-        extension
-    ));
-
-    fs::copy(source_path, &backup_path)
-        .map_err(|e| format!("Failed to create metadata backup: {}", e))?;
-
-    Ok(Some(backup_path))
-}
-
-fn cleanup_metadata_backup(path: &Option<PathBuf>) {
-    if let Some(path) = path {
-        let _ = fs::remove_file(path);
-    }
 }
 
 /// Copies metadata from source to destination.
@@ -1619,7 +1565,7 @@ pub(crate) fn apply_edit_params(mut img: DynamicImage, params: &EditParams) -> R
     // Correct the oriented source before crop/resize, using face coordinates
     // in that same space. Display, face crops and export share this pipeline.
     if params.auto_enhance.unwrap_or(false) {
-        crate::t_enhance::apply_auto_enhance_preset(&mut img, params.auto_enhance_preset.unwrap_or(1));
+        crate::t_enhance::render_lucky(&mut img, params.auto_enhance_preset.unwrap_or(1), params.lucky_denoise);
     }
     // Red-eye only for the Redeye tool: iAuto 2019 (I'm Feeling Lucky's default) has no red-eye
     // step (that is its "+ RE" variant), and running it on every enhanced photo turned reddish

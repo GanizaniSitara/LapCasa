@@ -5,12 +5,11 @@ Application code is GPL-3.0-or-later; original attribution and notices are retai
 
 ## Windows public beta
 
-[Download LapCasa 0.5.0-beta.1](https://github.com/GanizaniSitara/LapCasa/releases/tag/v0.5.0-beta.1).
-Extract the complete Windows x64 ZIP and run lap-casa.exe, keeping the DLLs and
-resource folders together. Existing Microsoft WebView2 and Visual C++ runtimes
-are required. This is an unsigned portable beta, without an installer or updater.
+[Download LapCasa 0.5.0-beta.3 for Windows x64](https://github.com/GanizaniSitara/LapCasa/releases/tag/v0.5.0-beta.3).
+Back up your catalogue and settings before upgrading. Run the unsigned MSI installer.
+Setup can download WebView2 if your PC needs it.
 
-- Search words, folders and dates; see approximate visual matches separately.
+- Open a search result and use the arrow keys or mouse wheel to browse matches across folders. Choose **Album** to see neighbouring photos.
 - Find photos by description in English; select the interface language separately.
 - Review individual model terms before optional downloads. No model weights ship.
 - Use offline/local maps by default, or explicitly choose an online provider.
@@ -18,7 +17,8 @@ are required. This is an unsigned portable beta, without an installer or updater
 - Keep non-destructive editing history and browse with the light default theme.
 
 FFmpeg/ffprobe are optional and are **not included** in the public download.
-Video processing and FFmpeg-backed formats need separately obtained tools;
+Windows x64 can download verified tools from Settings > Search > Model downloads
+after licence review. Video processing and FFmpeg-backed formats need these optional tools;
 see [optional video tools](docs/optional-video-tools.txt).
 Picasa import needs an existing suitable Python interpreter.
 

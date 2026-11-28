@@ -1,10 +1,11 @@
 [package]
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 name = "lap-casa"
-version = "0.5.0-beta.1"
+default-run = "lap-casa"
+version = "0.5.0-beta.3"
 description = "An offline-first photo manager for large local libraries."
-homepage = "https://julyx10.github.io/lap"
-repository = "https://github.com/julyx10/lap"
+homepage = "https://github.com/GanizaniSitara/LapCasa"
+repository = "https://github.com/GanizaniSitara/LapCasa"
 authors = ["julyx10 <tiangle@gmail.com>"]
 edition = "2024"
 license = "GPL-3.0-or-later"
@@ -14,12 +15,12 @@ build = "build.rs"
 cc = "1"
 pkg-config = "0.3"
 tauri-build = { version = "2", features = ["codegen"] }
+tauri-codegen = "2"
 
 [profile.release]
 codegen-units = 1
 lto = true
 opt-level = 3
-panic = "abort"
 strip = true
 
 # Quick builds for trying a change: release optimisation without whole-program LTO,
@@ -40,11 +41,8 @@ tauri = { version = "2", features = [
     "protocol-asset",
 ] }
 tauri-plugin-window-state = "2.4.1"
-tauri-plugin-shell = "2.3.5"
-tauri-plugin-os = "2.3.2"
-tauri-plugin-fs = "2.4.5"
 tauri-plugin-dialog = "2.6.0"
-tauri-plugin-process = "2.3.1"
+
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 rusqlite = { version = "0.32.1", features = ["bundled", "collation"] }
@@ -80,6 +78,9 @@ ndarray = "0.16"
 tokenizers = { version = "0.20", default-features = false, features = ["onig"] }
 uuid = { version = "1", features = ["v4"] }
 blake3 = "1.8.3"
+tempfile = "3"
+same-file = "1"
+crc32fast = "1"
 sha2 = "0.10"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 jxl-oxide = { version = "0.12.5", features = ["image"] }
@@ -97,7 +98,7 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = ["N
 
 [target.'cfg(target_os = "windows")'.dependencies]
 clipboard-win = "5.4.1"
-windows = { version = "0.61.3", default-features = false, features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging", "Win32_System_LibraryLoader", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_DirectComposition", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Threading"] }
+windows = { version = "0.61.3", default-features = false, features = ["Win32_Foundation", "Win32_System_IO", "Win32_System_Com", "Win32_UI_Shell", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging", "Win32_System_LibraryLoader", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_DirectComposition", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Threading"] }
 
 [features]
 # This feature is used for production builds or when a dev server is not specified, DO NOT REMOVE!!

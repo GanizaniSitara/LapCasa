@@ -4,12 +4,10 @@
 //! exactly that rectangle and draws the same rows (AFile::get_grouped_query_rows).
 //! Windows only for now; elsewhere the commands do nothing and the web grid stays.
 //!
-//! Every paint is complete: missing rows are fetched and missing tiles decoded (in
-//! parallel) before the frame is drawn. Decoded tiles are kept in a bounded cache (the screen
-//! plus a prefetch band around it, least recently drawn evicted first), the band ahead of the
-//! scroll is decoded in the background, and a background pass fills the rows and makes sure
-//! the start of every section has a cached source after the view opens.
+//! Paint reads decoded pixels from a bounded cache. Workers fetch missing rows, decode
+//! visible tiles and prefetch the scroll band, then invalidate the window as results arrive.
 use crate::t_sqlite::{AFile, GroupedQueryGroup, GroupedQueryRow, QueryParams};
+use crate::t_config::FolderPosition;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -18,6 +16,23 @@ use std::sync::{Arc, Mutex, OnceLock};
 static APP: OnceLock<tauri::AppHandle> = OnceLock::new();
 // The model last shown, so a refresh can re-read the same query (a scan adding files).
 static SHOWN: Mutex<Option<Arc<Model>>> = Mutex::new(None);
+#[cfg(windows)]
+static GRID_QUERY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn repaint_first_frame(window: &tauri::WebviewWindow) {
+    #[cfg(windows)]
+    let _ = window.run_on_main_thread(win::repaint);
+    #[cfg(not(windows))]
+    let _ = window;
+}
+
+pub(crate) fn first_frame_pending() -> bool {
+    #[cfg(windows)]
+    return win::is_visible() && SHOWN.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|model|
+        model.total_rows > 0 && !model.warming_started.load(std::sync::atomic::Ordering::Acquire));
+    #[cfg(not(windows))]
+    false
+}
 
 fn emit(event: &str, payload: serde_json::Value) {
     use tauri::Emitter;
@@ -51,26 +66,32 @@ pub fn native_grid_place(window: tauri::WebviewWindow, rect: Option<GridRect>, h
 
 /// Draw this query's grouped rows (the page's People/Folders query), tiles `tile` CSS px.
 #[tauri::command]
-pub fn native_grid_show(window: tauri::WebviewWindow, params: QueryParams, tile: f64, face_size: u32, library_id: String) -> Result<(), String> {
+pub async fn native_grid_show(window: tauri::WebviewWindow, params: QueryParams, tile: f64, face_size: u32, library_id: String, initial_row_index: Option<i64>, initial_position: Option<FolderPosition>) -> Result<(), String> {
     #[cfg(windows)]
     {
         let scale = window.scale_factor().map_err(|e| e.to_string())?;
         let _ = APP.set(tauri::Manager::app_handle(&window).clone());
-        let started = std::time::Instant::now();
-        let groups = AFile::get_grouped_query_rows(&params, 0, 0)?.groups;
-        trace(format_args!("show groups={} tile={tile} scale={scale} ms={}", groups.len(), started.elapsed().as_millis()));
-        let cell = (tile * scale).round().max(32.0) as u32;
-        // The page's item is the tile plus 20 CSS px (padding, border, gap): the same column pitch
-        // gives the same column count as the page's grid (LAP-071). Exactly the page's, not the
-        // rounded cell's: a cell rounded up would widen every column and lose the last one.
-        let pitch = (tile + 20.0) * scale;
-        let model = Arc::new(Model::new(params, groups, cell, pitch, scale, face_size, library_id));
-        Model::fill_in_background(model.clone());
-        *SHOWN.lock().unwrap() = Some(model.clone());
-        window.run_on_main_thread(move || win::show(model)).map_err(|e| e.to_string())?;
+        let generation = GRID_QUERY.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        let model = tauri::async_runtime::spawn_blocking(move || {
+            let started = std::time::Instant::now();
+            let groups = AFile::get_grouped_query_rows(&params, 0, 0)?.groups;
+            trace(format_args!("show groups={} tile={tile} scale={scale} ms={}", groups.len(), started.elapsed().as_millis()));
+            let cell = (tile * scale).round().max(32.0) as u32;
+            // The page's item is the tile plus 20 CSS px (padding, border, gap): the same column pitch
+            // gives the same column count as the page's grid (LAP-071). Exactly the page's, not the
+            // rounded cell's: a cell rounded up would widen every column and lose the last one.
+            let pitch = (tile + 20.0) * scale;
+            let model = Arc::new(Model::new(params, groups, cell, pitch, scale, face_size, library_id));
+            Ok::<_, String>(model)
+        }).await.map_err(|e| e.to_string())??;
+        window.run_on_main_thread(move || {
+            if GRID_QUERY.load(std::sync::atomic::Ordering::SeqCst) != generation { return; }
+            *SHOWN.lock().unwrap_or_else(|e| e.into_inner()) = Some(model.clone());
+            win::show(model, initial_row_index, initial_position.as_ref());
+        }).map_err(|e| e.to_string())?;
     }
     #[cfg(not(windows))]
-    let _ = (window, params, tile, face_size, library_id);
+    let _ = (window, params, tile, face_size, library_id, initial_row_index, initial_position);
     Ok(())
 }
 
@@ -79,27 +100,44 @@ pub fn native_grid_show(window: tauri::WebviewWindow, params: QueryParams, tile:
 /// `focus` (a folder path), bring that folder's first section to the top if it now exists;
 /// returns whether it did.
 #[tauri::command]
-pub fn native_grid_refresh(window: tauri::WebviewWindow, focus: Option<String>) -> Result<bool, String> {
+pub async fn native_grid_refresh(window: tauri::WebviewWindow, focus: Option<String>) -> Result<bool, String> {
     #[cfg(windows)]
     {
-        let Some(old) = SHOWN.lock().unwrap().clone() else { return Ok(false) };
+        static REFRESH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let _refresh = REFRESH.lock().await;
+        let generation = GRID_QUERY.load(std::sync::atomic::Ordering::SeqCst);
+        let Some(old) = SHOWN.lock().unwrap_or_else(|e| e.into_inner()).clone() else { return Ok(false) };
         let started = std::time::Instant::now();
-        // A new load seed, as the page sends on each load: the People/Folders section lists are
-        // cached per load, and a scan's new folder must not be served the old list.
-        let mut params = old.params.clone();
-        params.random_seed = params.random_seed.wrapping_add(1);
-        let groups = AFile::get_grouped_query_rows(&params, 0, 0)?.groups;
-        let focus = focus.map(|f| f.to_lowercase());
-        let focus_row = focus.as_deref().and_then(|f| groups.iter()
-            .find(|g| g.group_id.to_lowercase().starts_with(f)).map(|g| g.row_index));
-        trace(format_args!("refresh groups={} focus={focus_row:?} ms={}", groups.len(), started.elapsed().as_millis()));
-        let model = Model::new(params, groups, old.cell, old.pitch, old.scale, old.face_size, old.library_id.clone());
-        *model.tiles.lock().unwrap() = old.tiles.lock().unwrap().clone();
-        let model = Arc::new(model);
-        Model::fill_in_background(model.clone());
-        *SHOWN.lock().unwrap() = Some(model.clone());
-        window.run_on_main_thread(move || win::replace(model, focus_row)).map_err(|e| e.to_string())?;
-        return Ok(focus_row.is_some());
+        let base = Arc::clone(&old);
+        let (model, focus_row) = tauri::async_runtime::spawn_blocking(move || {
+            // A new load seed, as the page sends on each load: the People/Folders section lists are
+            // cached per load, and a scan's new folder must not be served the old list.
+            let mut params = old.params.clone();
+            params.random_seed = params.random_seed.wrapping_add(1);
+            let groups = AFile::get_grouped_query_rows(&params, 0, 0)?.groups;
+            let focus = focus.map(|f| f.to_lowercase());
+            let focus_row = focus.as_deref().and_then(|f| groups.iter()
+                .find(|g| g.group_id.to_lowercase().starts_with(f)).map(|g| g.row_index));
+            trace(format_args!("refresh groups={} focus={focus_row:?} ms={}", groups.len(), started.elapsed().as_millis()));
+            let model = Model::new(params, groups, old.cell, old.pitch, old.scale, old.face_size, old.library_id.clone());
+            *model.tiles.lock().unwrap() = old.tiles.lock().unwrap().clone();
+            let model = Arc::new(model);
+            Ok::<_, String>((model, focus_row))
+        }).await.map_err(|e| e.to_string())??;
+        let (reply, result) = tokio::sync::oneshot::channel();
+        window.run_on_main_thread(move || {
+            let mut shown = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
+            if GRID_QUERY.load(std::sync::atomic::Ordering::SeqCst) != generation ||
+                !shown.as_ref().is_some_and(|current| Arc::ptr_eq(current, &base)) {
+                let _ = reply.send(false);
+                return;
+            }
+            *shown = Some(model.clone());
+            drop(shown);
+            win::replace(model, focus_row);
+            let _ = reply.send(focus_row.is_some());
+        }).map_err(|e| e.to_string())?;
+        return result.await.map_err(|e| e.to_string());
     }
     #[cfg(not(windows))]
     { let _ = (window, focus); Ok(false) }
@@ -107,7 +145,7 @@ pub fn native_grid_refresh(window: tauri::WebviewWindow, focus: Option<String>) 
 
 /// Update a photo's cached tile in the shown native grid after its edit recipe changes.
 pub fn refresh_file(file_id: i64) {
-    let Some(model) = SHOWN.lock().unwrap().clone() else { return };
+    let Some(model) = SHOWN.lock().unwrap_or_else(|e| e.into_inner()).clone() else { return };
     let edits = AFile::get_file_info(file_id).ok().flatten().and_then(|f| f.edits);
     let mut changed = Vec::new();
     {
@@ -137,11 +175,21 @@ pub fn refresh_file(file_id: i64) {
 
 /// Bring a section (its header row index) to the top, at once (Picasa jumps, no animation).
 #[tauri::command]
-pub fn native_grid_scroll_to(window: tauri::WebviewWindow, row_index: i64) -> Result<(), String> {
+pub fn native_grid_scroll_to(window: tauri::WebviewWindow, row_index: i64, position: Option<FolderPosition>) -> Result<(), String> {
     #[cfg(windows)]
-    window.run_on_main_thread(move || win::scroll_to_row(row_index)).map_err(|e| e.to_string())?;
+    window.run_on_main_thread(move || win::scroll_to_row_at(row_index, position.as_ref())).map_err(|e| e.to_string())?;
     #[cfg(not(windows))]
-    let _ = (window, row_index);
+    let _ = (window, row_index, position);
+    Ok(())
+}
+
+/// Keep the native frame and viewport in step with the page's keyboard selection.
+#[tauri::command]
+pub fn native_grid_select(window: tauri::WebviewWindow, file_index: i64, ensure_visible: Option<bool>) -> Result<(), String> {
+    #[cfg(windows)]
+    window.run_on_main_thread(move || win::select(file_index, ensure_visible.unwrap_or(true))).map_err(|e| e.to_string())?;
+    #[cfg(not(windows))]
+    let _ = (window, file_index, ensure_visible);
     Ok(())
 }
 
@@ -216,6 +264,7 @@ struct FaceBox {
 struct Tile {
     w: u32,
     h: u32,
+    image_rect: (u32, u32, u32, u32),
     px: Vec<u32>,
     // A face cut from a thumbnail too small for full quality; the sharp one is on its way.
     soft: bool,
@@ -315,17 +364,18 @@ struct Model {
     boxes: Mutex<HashMap<i64, Arc<HashMap<i64, FaceBox>>>>,
     tiles: Mutex<TileCache>,
     // A prefetch of the band around the screen is running (one at a time).
-    prefetching: std::sync::atomic::AtomicBool,
+    // None means idle. While active, retain only the latest requested band.
+    prefetch_queue: Mutex<Option<Vec<(usize, usize)>>>,
     // Tiles drawn soft (or not at all) because the sharp face needs the original photo;
     // one background worker decodes those and redraws, never the paint itself.
     upgrades: Mutex<Vec<Item>>,
     upgrading: std::sync::atomic::AtomicBool,
     // Faces even the original could not give (kept out of the queue).
     upgrade_failed: Mutex<std::collections::HashSet<(i64, i64)>>,
+    warming_started: std::sync::atomic::AtomicBool,
 }
 
 const FACE_ASPECT: f64 = 5.0 / 6.0;
-const ROW_CHUNK: i64 = 2000;
 // Screens of tiles prefetched ahead of the scroll and behind it. The tile cache keeps
 // KEEP_SCREENS screens, more than the screen plus both bands, so a frame's own tiles are never
 // the ones evicted.
@@ -335,8 +385,7 @@ const KEEP_SCREENS: usize = 5;
 // Tiles at the start of each section whose sources the background pass makes sure of.
 const WARM_PER_SECTION: usize = 40;
 
-/// Picasa's wheel motion (LAP-081, LAP-083), as reconstructed from Picasa (C:/Data/lap052/
-/// picasa-wheel-re/findings.json; the page's grid uses the same, src-vite/src/common/wheelEasing.ts):
+/// Picasa's wheel motion, shared with src-vite/src/common/wheelEasing.ts:
 /// every detent, a lone one too, moves DETENT_PX and eases in over DETENT_MS (half with Shift):
 /// 6% at 40 ms, 80% at 240 ms, 95% at 390 ms. Detents that come quickly overlap instead of
 /// restarting, so fast wheeling glides and then slows down along a long tail. A reversal starts
@@ -403,9 +452,10 @@ impl Model {
         let total_rows = groups.last().map(|g| (g.row_index + g.count + 1) as usize).unwrap_or(0);
         Model { params, groups, total_rows, cell, pitch, scale, face_size, library_id, rows: Mutex::new(vec![None; total_rows]),
             boxes: Mutex::new(HashMap::new()), tiles: Mutex::new(TileCache { map: HashMap::new(), clock: 0, capacity: 256 }),
-            prefetching: std::sync::atomic::AtomicBool::new(false),
+            prefetch_queue: Mutex::new(None),
             upgrades: Mutex::new(Vec::new()), upgrading: std::sync::atomic::AtomicBool::new(false),
-            upgrade_failed: Mutex::new(std::collections::HashSet::new()) }
+            upgrade_failed: Mutex::new(std::collections::HashSet::new()),
+            warming_started: std::sync::atomic::AtomicBool::new(false) }
     }
 
     /// The person a section is, in the People view only: there a positive group id is a person.
@@ -416,21 +466,23 @@ impl Model {
     }
 
     /// Fetch rows [start, start + n) into the store (no-op for rows already present).
-    fn load_rows(&self, start: usize, n: usize) {
+    fn load_rows(&self, start: usize, n: usize) -> bool {
         let end = (start + n).min(self.total_rows);
-        if start >= end { return; }
-        if self.rows.lock().unwrap()[start..end].iter().all(|r| r.is_some()) { return; }
-        let Ok(result) = AFile::get_grouped_query_rows(&self.params, start as i64, (end - start) as i64) else { return };
+        if start >= end || self.rows.lock().unwrap()[start..end].iter().all(Option::is_some) { return false; }
+        let Ok(result) = AFile::get_grouped_query_rows(&self.params, start as i64, (end - start) as i64) else { return false };
         let mut rows = self.rows.lock().unwrap();
+        let mut loaded = false;
         for (i, row) in result.rows.into_iter().enumerate() {
             if let GroupedQueryRow::Item { group_id, file_index, file, .. } = row {
                 if let (Some(slot), Some(file_id)) = (rows.get_mut(start + i), file.id) {
+                    loaded |= slot.is_none();
                     *slot = Some(Item { file_id, file_index, rotate: file.rotate.unwrap_or(0), path: file.file_path.clone().unwrap_or_default(),
                         version: file.modified_at.unwrap_or(0), edits: file.edits.clone(), person: self.is_person_group(&group_id),
                         hidden: file.is_hidden.unwrap_or(false) });
                 }
             }
         }
+        loaded
     }
 
     /// This person's face boxes by file id: confirmed and suggested faces, then (as the page
@@ -461,14 +513,14 @@ impl Model {
             return if m.dimmed.contains(&file_id) { Mark::Dimmed }
                 else if m.suggested.contains(&file_id) { Mark::Suggested } else { Mark::Confirmed };
         }
-        self.person_boxes(person).get(&file_id).map(|b| b.mark).unwrap_or(Mark::Confirmed)
+        self.boxes.lock().unwrap().get(&person).and_then(|boxes| boxes.get(&file_id).map(|b| b.mark)).unwrap_or(Mark::Confirmed)
     }
 
     /// A person section's (confirmed, pending suggestions) for its header.
     fn person_counts(&self, person: i64, rows: i64) -> (i64, i64) {
         let (suggested, dimmed) = match page_marks().lock().unwrap().get(&person) {
             Some(m) => (m.suggested.len() as i64, m.dimmed.len() as i64),
-            None => (self.person_boxes(person).values().filter(|b| b.mark == Mark::Suggested).count() as i64, 0),
+            None => (self.boxes.lock().unwrap().get(&person).map_or(0, |boxes| boxes.values().filter(|b| b.mark == Mark::Suggested).count() as i64), 0),
         };
         ((rows - suggested - dimmed).max(0), suggested)
     }
@@ -481,9 +533,7 @@ impl Model {
     /// Where a tile's pixels come from, cheapest first: for a face the page's face cache, a crop
     /// of the cached thumbnail, else the original photo (then cached for both grids); for a
     /// folder photo the page's thumbnail, auto-enhanced as the page shows it.
-    /// Without `allow_original` (the paint path) a face too small in the thumbnail is cut soft
-    /// instead (second value true) and upgraded in the background (Picasa cuts faces from its
-    /// thumbnails; decoding originals while painting once stalled a frame 22 s).
+    /// Prefetch may use a soft thumbnail crop until the visible-tile worker sharpens it.
     fn source(&self, item: &Item, allow_original: bool) -> Option<(Source, bool)> {
         match item.person {
             Some(person) => {
@@ -502,9 +552,8 @@ impl Model {
                         return Some((Source::Image(img), true));
                     }
                 }
-                // No usable thumbnail crop at all (an edited photo, an odd thumbnail): even the
-                // paint decodes the original, so no tile is ever left blank. Rare, unlike the
-                // small faces above that used to make whole frames wait on originals.
+                // No cached face crop is usable. Let the visible-tile worker read the original.
+                if !allow_original { return None; }
                 trace(format_args!("face from original file={} person={person}", item.file_id));
                 let bytes = crate::t_face_thumb::generate_from_original(&item.path, item.file_id, bbox, self.face_size, aspect, *face_id).ok()?;
                 let _ = crate::t_thumb_cache::put_face(&key, &bytes);
@@ -516,10 +565,8 @@ impl Model {
                         return Some((Source::Bytes(bytes), false));
                     }
                 }
-                let mut bytes = crate::t_protocol::grid_thumbnail(item.file_id, &self.library_id, &mut |_, _| {})?;
-                if crate::t_enhance::is_file_auto_enhanced(item.file_id) {
-                    bytes = crate::t_enhance::apply_auto_enhance_to_bytes_for_file(&bytes, Some(item.file_id)).unwrap_or(bytes);
-                }
+                let bytes = crate::t_protocol::grid_thumbnail(item.file_id, &self.library_id, &mut |_, _| {})?;
+                let bytes = crate::t_protocol::enhanced_thumbnail(bytes, item.edits.as_deref());
                 Some((Source::Bytes(bytes), false))
             }
         }
@@ -557,7 +604,7 @@ impl Model {
             let (tx, ty) = (x + ox, y + oy);
             if tx < w && ty < h { px[(ty * w + tx) as usize] = (p[0] as u32) << 16 | (p[1] as u32) << 8 | p[2] as u32; }
         }
-        Some(Tile { w, h, px, soft })
+        Some(Tile { w, h, image_rect: (ox, oy, iw, ih), px, soft })
     }
 
     /// Run `f` over items on up to one thread per core (at most `max_threads`).
@@ -570,47 +617,61 @@ impl Model {
         });
     }
 
-    /// These items' tiles, decoding (in parallel) any that are not cached. Returned directly,
-    /// so a tile evicted meanwhile still reaches the frame; one that cannot be decoded is left out.
-    /// `allow_original` as for `source`.
-    fn ensure_tiles(&self, items: &[Item], max_threads: usize, allow_original: bool) -> HashMap<(i64, i64), Arc<Tile>> {
+    /// Decode missing tiles off the UI thread. Report whether a repaint can show new pixels.
+    fn ensure_tiles(&self, items: &[Item], max_threads: usize, allow_original: bool) -> bool {
         let key = |i: &Item| (i.file_id, i.person.unwrap_or(0));
-        let mut got = HashMap::new();
-        let mut missing: Vec<&Item> = Vec::new();
-        {
-            let mut tiles = self.tiles.lock().unwrap();
+        let missing: Vec<_> = {
+            let tiles = self.tiles.lock().unwrap();
             let mut seen = std::collections::HashSet::new();
-            for i in items {
-                if !seen.insert(key(i)) { continue; }
-                match tiles.get(&key(i)) { Some(t) => { got.insert(key(i), t); } None => missing.push(i) }
-            }
-        }
+            items.iter().filter(|item| seen.insert(key(item)) && !tiles.map.contains_key(&key(item))).collect()
+        };
         let fresh = Mutex::new(Vec::new());
-        Self::in_parallel(&missing, max_threads, |item| match self.decode(item, allow_original) {
-            Some(t) => fresh.lock().unwrap().push((key(item), Arc::new(t))),
-            // The paint path leaves these to the background upgrade.
-            None if !allow_original => {}
-            None => trace(format_args!("tile failed file={} person={:?}", item.file_id, item.person)),
+        Self::in_parallel(&missing, max_threads, |item| {
+            if let Some(tile) = self.decode(item, allow_original) {
+                fresh.lock().unwrap().push((key(item), Arc::new(tile)));
+            }
         });
+        let fresh = fresh.into_inner().unwrap();
+        let changed = !fresh.is_empty();
         let mut tiles = self.tiles.lock().unwrap();
-        for (k, t) in fresh.into_inner().unwrap() { tiles.insert(k, t.clone()); got.insert(k, t); }
-        got
+        for (key, tile) in fresh {
+            if !tiles.map.contains_key(&key) { tiles.insert(key, tile); }
+        }
+        changed
     }
 
-    /// Decode the tiles of these row ranges in the background, one prefetch at a time; a request
-    /// while one runs is dropped (the next frame asks again for the band it then needs).
-    fn prefetch(model: &Arc<Model>, ranges: Vec<(usize, usize)>) {
-        use std::sync::atomic::Ordering;
-        if ranges.is_empty() || model.prefetching.swap(true, Ordering::AcqRel) { return; }
+    /// Load rows and decode the scroll band off the window thread.
+    fn prefetch(model: &Arc<Model>, mut ranges: Vec<(usize, usize)>) {
+        if ranges.is_empty() { return; }
+        {
+            let mut queue = model.prefetch_queue.lock().unwrap();
+            if let Some(next) = queue.as_mut() {
+                *next = ranges;
+                return;
+            }
+            *queue = Some(Vec::new());
+        }
         let model = model.clone();
-        std::thread::spawn(move || {
-            for &(start, n) in &ranges { model.load_rows(start, n); }
+        std::thread::spawn(move || loop {
+            let mut loaded_rows = false;
+            for &(start, n) in &ranges { loaded_rows |= model.load_rows(start, n); }
+            #[cfg(windows)]
+            if loaded_rows { win::invalidate(); }
             let items: Vec<Item> = {
                 let rows = model.rows.lock().unwrap();
                 ranges.iter().flat_map(|&(start, n)| rows[start.min(rows.len())..(start + n).min(rows.len())].iter().flatten().cloned()).collect()
             };
-            model.ensure_tiles(&items, usize::MAX, false);
-            model.prefetching.store(false, Ordering::Release);
+            let new_tiles = model.ensure_tiles(&items, 2, false);
+            #[cfg(windows)]
+            if new_tiles { win::invalidate(); }
+            let mut queue = model.prefetch_queue.lock().unwrap();
+            match queue.take() {
+                Some(next) if !next.is_empty() => {
+                    ranges = next;
+                    *queue = Some(Vec::new());
+                }
+                _ => break,
+            }
         });
     }
 
@@ -621,22 +682,30 @@ impl Model {
         let pending: Vec<Item> = {
             let tiles = model.tiles.lock().unwrap();
             let failed = model.upgrade_failed.lock().unwrap();
-            items.iter().filter(|i| i.person.is_some() && !failed.contains(&(i.file_id, i.person.unwrap_or(0)))
+            items.iter().filter(|i| !failed.contains(&(i.file_id, i.person.unwrap_or(0)))
                 && tiles.map.get(&(i.file_id, i.person.unwrap_or(0))).map(|(t, _)| t.soft).unwrap_or(true)).cloned().collect()
         };
         if pending.is_empty() { return; }
         {
             let mut queue = model.upgrades.lock().unwrap();
-            for i in pending { if !queue.iter().any(|q| q.file_id == i.file_id && q.person == i.person) { queue.push(i); } }
+            *queue = pending;
+            queue.reverse();
+            if model.upgrading.swap(true, std::sync::atomic::Ordering::AcqRel) { return; }
         }
-        if model.upgrading.swap(true, std::sync::atomic::Ordering::AcqRel) { return; }
         let model = model.clone();
         std::thread::spawn(move || {
             loop {
                 if Arc::strong_count(&model) == 1 { break; } // view replaced
-                let next = { let mut q = model.upgrades.lock().unwrap(); if q.is_empty() { None } else { Some(q.remove(0)) } };
-                let Some(item) = next else { break };
+                let item = {
+                    let mut queue = model.upgrades.lock().unwrap();
+                    let Some(item) = queue.pop() else {
+                        model.upgrading.store(false, std::sync::atomic::Ordering::Release);
+                        return;
+                    };
+                    item
+                };
                 let key = (item.file_id, item.person.unwrap_or(0));
+                if model.tiles.lock().unwrap().map.get(&key).is_some_and(|(tile, _)| !tile.soft) { continue; }
                 match model.decode(&item, true) {
                     Some(t) => {
                         model.tiles.lock().unwrap().insert(key, Arc::new(t));
@@ -652,23 +721,24 @@ impl Model {
         });
     }
 
-    /// After the view opens: every row, then a cached source for the start of every section, so a
-    /// click on any section paints from caches (its pixels are decoded then, not kept from now).
-    fn fill_in_background(model: Arc<Model>) {
+    fn warm_ranges(&self, preferred_row: i64) -> Vec<(usize, usize)> {
+        let first = self.groups.iter().rposition(|g| g.row_index <= preferred_row).unwrap_or(0);
+        self.groups[first..].iter().chain(self.groups[..first].iter())
+            .map(|g| (g.row_index as usize + 1, (g.count as usize).min(WARM_PER_SECTION)))
+            .collect()
+    }
+
+    /// After the destination frame: warm a bounded screen per section, starting nearby.
+    /// Other metadata stays on demand; walking every row competes with the user's viewport.
+    fn fill_in_background(model: Arc<Model>, preferred_row: i64) {
+        if model.warming_started.swap(true, std::sync::atomic::Ordering::AcqRel) { return; }
+        trace(format_args!("warm start section={preferred_row}"));
         std::thread::spawn(move || {
-            let mut start = 0;
-            while start < model.total_rows {
-                model.load_rows(start, ROW_CHUNK as usize);
-                start += ROW_CHUNK as usize;
-                if Arc::strong_count(&model) == 1 { return; } // view replaced
-            }
-            // Warm each section's first screen the way Picasa's scanner works: small batches
-            // (16) on two threads, a 10 ms sleep after each, and no work at all while the user
-            // is using the app, so the warm-up never competes with what is on screen.
             let replaced = || Arc::strong_count(&model) == 1;
-            for g in &model.groups {
-                let first = g.row_index as usize + 1;
-                let n = (g.count as usize).min(WARM_PER_SECTION);
+            for (first, n) in model.warm_ranges(preferred_row) {
+                crate::scheduler::cooperative_yield_blocking_cancellable(replaced);
+                if replaced() { return; }
+                model.load_rows(first, n);
                 let items: Vec<Item> = model.rows.lock().unwrap()[first..first + n].iter().flatten().cloned().collect();
                 for batch in items.chunks(16) {
                     crate::scheduler::cooperative_yield_blocking_cancellable(replaced);
@@ -686,7 +756,7 @@ impl Model {
 // Grid background. The factory pixel gate (lapcasa-native-people.py) reads flat blocks of this
 // colour as undrawn tiles, so keep it in step with BACKGROUND there.
 const BACKGROUND: u32 = 0x00eeeeee;
-const SELECTED: u32 = 0x005b5bd6;
+const SELECTED: u32 = 0x00009eff;
 
 /// Test tools set LAP_NATIVE_GRID_LOG to a file path to get one line per event, each
 /// stamped with Unix time in milliseconds.
@@ -702,7 +772,7 @@ fn trace(line: std::fmt::Arguments) {
 
 #[cfg(windows)]
 mod win {
-    use super::{GridRect, GroupedQueryGroup, Item, Mark, Model, QueryParams, WheelMotion, AHEAD_SCREENS, BACKGROUND, BEHIND_SCREENS, KEEP_SCREENS, SELECTED};
+    use super::{FolderPosition, GridRect, GroupedQueryGroup, Item, Mark, Model, QueryParams, WheelMotion, AHEAD_SCREENS, BACKGROUND, BEHIND_SCREENS, KEEP_SCREENS, SELECTED};
     use std::cell::RefCell;
     use std::sync::atomic::{AtomicIsize, Ordering};
     use std::sync::Arc;
@@ -753,6 +823,17 @@ mod win {
             match rect {
                 Some(r) if r.width > 0.0 && r.height > 0.0 => {
                     let before = client_size();
+                    if before.0 != (r.width * scale).round() as i32 {
+                        VIEW.with(|v| if let Some(view) = v.borrow().as_ref() {
+                            RESIZE_ANCHOR.with(|a| {
+                                if a.borrow().is_none() {
+                                    *a.borrow_mut() = anchor_at(&view.model, view.scroll, 0, 0)
+                                        .and_then(|anchor| section_of(&view.model, anchor.section)
+                                            .map(|group| (group.group_id.clone(), anchor)));
+                                }
+                            });
+                        });
+                    }
                     let _ = SetWindowPos(hwnd, Some(HWND_TOP),
                         (r.x * scale).round() as i32, (r.y * scale).round() as i32,
                         (r.width * scale).round() as i32, (r.height * scale).round() as i32,
@@ -789,10 +870,11 @@ mod win {
         }
     }
 
-    pub fn show(model: Arc<Model>) {
+    pub fn show(model: Arc<Model>, initial_row_index: Option<i64>, position: Option<&FolderPosition>) {
         VIEW.with(|v| {
             let mut v = v.borrow_mut();
             let anchor = ZOOM_ANCHOR.with(|z| z.borrow_mut().take()).filter(|(_, at)| at.elapsed().as_secs_f64() < 2.0).map(|(a, _)| a);
+            let resized = RESIZE_ANCHOR.with(|a| a.borrow_mut().take());
             let mut view = View { model, scroll: 0.0, target: 0.0, motion: WheelMotion::default(), selected: None, section: 0 };
             // The same query again keeps the user's place (LAP-082): the page reloads it after a
             // tick/x review with a fresh random seed and new counts, and after a resize or zoom
@@ -816,11 +898,19 @@ mod win {
                     // zoom, else the same place within the same person or folder (by group id:
                     // its row index can move when counts change).
                     let group = section_of(&old.model, old.section);
-                    let within = group.map(|g| (old.scroll - section_top(&old.model, old.section)) / section_height(&old.model, g).max(1.0)).unwrap_or(0.0);
                     let section = group.and_then(|g| m.groups.iter().find(|n| n.group_id == g.group_id)).map(|g| g.row_index).unwrap_or(0);
+                    // Capture before SetWindowPos: the old model's columns use the live width.
+                    let viewport = resized.and_then(|(id, mut a)| {
+                        a.section = m.groups.iter().find(|g| g.group_id == id)?.row_index;
+                        Some(a)
+                    }).or_else(|| anchor_at(&old.model, old.scroll, 0, 0).and_then(|mut a| {
+                        let old_group = section_of(&old.model, a.section)?;
+                        a.section = m.groups.iter().find(|g| g.group_id == old_group.group_id)?.row_index;
+                        Some(a)
+                    }));
                     let y = match &anchor {
                         Some(a) => anchor_y(m, a) - a.y as f64,
-                        None => section_top(m, section) + section_of(m, section).map(|g| within * section_height(m, g)).unwrap_or(0.0),
+                        None => viewport.as_ref().map(|a| anchor_y(m, a)).unwrap_or_else(|| section_top(m, section)),
                     };
                     view.scroll = y.clamp(0.0, max_scroll(m));
                     view.target = view.scroll;
@@ -831,7 +921,13 @@ mod win {
                 }
                 // The page forgets its top section on every load; tell it which one is on top.
                 super::emit("native-grid-section", serde_json::json!({ "rowIndex": view.section }));
+            } else if let Some(section) = initial_row_index {
+                view.scroll = folder_position_y(&view.model, section, position).clamp(0.0, max_scroll(&view.model));
+                view.target = view.scroll;
+                view.motion.reset(view.scroll);
+                view.section = section;
             }
+            super::trace(format_args!("first frame section={} scroll={:.1}", view.section, view.scroll));
             *v = Some(view);
         });
         repaint();
@@ -854,6 +950,7 @@ mod win {
     #[derive(Debug)]
     struct Anchor { section: i64, item: Option<usize>, within: f64, y: i32 }
     thread_local! { static ZOOM_ANCHOR: RefCell<Option<(Anchor, std::time::Instant)>> = const { RefCell::new(None) }; }
+    thread_local! { static RESIZE_ANCHOR: RefCell<Option<(String, Anchor)>> = const { RefCell::new(None) }; }
 
     fn anchor_at(m: &Model, scroll: f64, x: i32, y: i32) -> Option<Anchor> {
         let content = scroll + y as f64;
@@ -862,7 +959,7 @@ mod win {
         for g in &m.groups {
             let sh = section_height(m, g);
             if content < top + sh {
-                let below = content - top - header_h(m);
+                let below = content - top - header_h(m, g);
                 if below < 0.0 || g.count == 0 { return Some(Anchor { section: g.row_index, item: None, within: content - top, y }); }
                 let rh = row_h(m, g);
                 let row = (below / rh).floor();
@@ -879,9 +976,17 @@ mod win {
     fn anchor_y(m: &Model, a: &Anchor) -> f64 {
         let top = section_top(m, a.section);
         match (a.item, section_of(m, a.section)) {
-            (Some(i), Some(g)) => top + header_h(m) + ((i / columns(m)) as f64 + a.within) * row_h(m, g),
+            (Some(i), Some(g)) => top + header_h(m, g) + ((i / columns(m)) as f64 + a.within) * row_h(m, g),
             _ => top + a.within,
         }
+    }
+
+    fn folder_position_y(m: &Model, section: i64, position: Option<&FolderPosition>) -> f64 {
+        let Some(g) = section_of(m, section) else { return section_top(m, section) };
+        let Some(p) = position.filter(|p| p.folder_path == g.group_id) else { return section_top(m, section) };
+        let within = if p.within.is_finite() { p.within.clamp(0.0, 1.0) } else { 0.0 };
+        let item = p.item_index.filter(|_| g.count > 0).map(|i| i.clamp(0, g.count - 1) as usize);
+        anchor_y(m, &Anchor { section, item, within: if item.is_some() { within } else { within * header_h(m, g) }, y: 0 })
     }
 
     /// New rows for the same view: keep where the user is (clamped to the new length).
@@ -901,19 +1006,50 @@ mod win {
     }
 
     pub fn scroll_to_row(row_index: i64) {
+        scroll_to_row_at(row_index, None);
+    }
+
+    pub fn scroll_to_row_at(row_index: i64, position: Option<&FolderPosition>) {
         super::trace(format_args!("scroll_to row={row_index}"));
         VIEW.with(|v| if let Some(view) = v.borrow_mut().as_mut() {
-            // Calendar's date sections: a Timeline jump lands on a row inside its section. People and
-            // Folders jump to sections, as before (section_top: the section starting at the row).
-            let dated = super::is_date_group(view.model.params.group_by) && !view.model.params.people_all && !view.model.params.folders_all;
-            let y = if dated { row_top(&view.model, row_index) } else { section_top(&view.model, row_index) };
+            // Item jumps (including pending People suggestions) land inside their section.
+            // A saved folder position additionally preserves its within-row offset.
+            let y = if position.is_some() { folder_position_y(&view.model, row_index, position) } else { row_top(&view.model, row_index) };
             view.scroll = y.min(max_scroll(&view.model));
             view.target = view.scroll;
             view.motion.reset(view.scroll);
-            view.section = if dated {
-                view.model.groups.iter().take_while(|g| g.row_index <= row_index).last().map(|g| g.row_index).unwrap_or(row_index)
-            } else { row_index };
+            view.section = view.model.groups.iter().take_while(|g| g.row_index <= row_index).last().map(|g| g.row_index).unwrap_or(row_index);
             emit_scroll(view);
+        });
+        repaint();
+    }
+
+    pub fn select(file_index: i64, ensure_visible: bool) {
+        VIEW.with(|v| if let Some(view) = v.borrow_mut().as_mut() {
+            view.selected = (file_index >= 0).then_some(file_index);
+            if !ensure_visible { return; }
+            let mut first = 0;
+            for group in &view.model.groups {
+                if file_index >= first && file_index < first + group.count {
+                    let row = group.row_index + 1 + file_index - first;
+                    let top = row_top(&view.model, row);
+                    let bottom = top + row_h(&view.model, group);
+                    let height = client_size().1 as f64;
+                    if top < view.scroll { view.scroll = top; }
+                    else if bottom > view.scroll + height { view.scroll = bottom - height; }
+                    view.scroll = view.scroll.clamp(0.0, max_scroll(&view.model));
+                    view.target = view.scroll;
+                    view.motion.reset(view.scroll);
+                    let section = top_section(&view.model, view.scroll);
+                    if section != view.section {
+                        view.section = section;
+                        super::emit("native-grid-section", serde_json::json!({ "rowIndex": section }));
+                    }
+                    emit_scroll(view);
+                    break;
+                }
+                first += group.count;
+            }
         });
         repaint();
     }
@@ -930,6 +1066,7 @@ mod win {
                 view.section = top;
                 super::emit("native-grid-section", serde_json::json!({ "rowIndex": top }));
             }
+            emit_scroll(view);
         });
         repaint();
     }
@@ -937,9 +1074,23 @@ mod win {
     thread_local! { static SCROLL_EMITTED: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) }; }
     /// Where the view is, for the page's scrollbar thumb: 0..1 of the scroll range.
     fn emit_scroll(view: &View) {
+        // A click, key or wheel move after resize supersedes its captured viewport.
+        RESIZE_ANCHOR.with(|pending| {
+            if pending.borrow().is_some() {
+                *pending.borrow_mut() = anchor_at(&view.model, view.scroll, 0, 0)
+                    .and_then(|anchor| section_of(&view.model, anchor.section)
+                        .map(|group| (group.group_id.clone(), anchor)));
+            }
+        });
         let max = max_scroll(&view.model);
         SCROLL_EMITTED.with(|t| t.set(now_ms()));
-        super::emit("native-grid-scroll", serde_json::json!({ "ratio": if max > 0.0 { view.scroll / max } else { 0.0 } }));
+        let position = anchor_at(&view.model, view.scroll, 0, 0).and_then(|a| {
+            let g = section_of(&view.model, a.section)?;
+            if g.group_id.parse::<i64>().is_ok() { return None; }
+            let file_id = a.item.and_then(|i| view.model.rows.lock().unwrap().get(g.row_index as usize + 1 + i).and_then(|item| item.as_ref().map(|item| item.file_id)));
+            Some(FolderPosition { folder_path: g.group_id.clone(), file_id, selected_file_id: None, item_index: a.item.map(|i| i as i64), within: if a.item.is_some() { a.within } else { a.within / header_h(&view.model, g).max(1.0) } })
+        });
+        super::emit("native-grid-scroll", serde_json::json!({ "ratio": if max > 0.0 { view.scroll / max } else { 0.0 }, "position": position }));
     }
 
     /// Ask for a repaint from any thread (no synchronous paint).
@@ -951,9 +1102,168 @@ mod win {
         if let Some(h) = hwnd() { unsafe { let _ = InvalidateRect(Some(h), None, false); let _ = UpdateWindow(h); } }
     }
 
+    pub fn is_visible() -> bool {
+        hwnd().is_some_and(|h| unsafe { IsWindowVisible(h).as_bool() })
+    }
+
+    #[cfg(test)]
+    mod startup_tests {
+        use super::*;
+        use crate::native_grid::WARM_PER_SECTION;
+
+        fn model() -> Arc<Model> {
+            let mut params = QueryParams::default();
+            params.people_all = true;
+            params.folders_all = true;
+            Arc::new(Model::new(params, vec![
+                GroupedQueryGroup { group_id: "42".into(), label: "Person".into(), count: 100, size: 0, row_index: 0 },
+                GroupedQueryGroup { group_id: "C:/Photos".into(), label: "Photos".into(), count: 5, size: 0, row_index: 101 },
+            ], 100, 120.0, 1.0, 128, String::new()))
+        }
+
+        #[test]
+        fn suggestion_item_jump_stays_inside_person_instead_of_advancing_to_next_section() {
+            VIEW.with(|v| *v.borrow_mut() = None);
+            let m = model();
+            let expected = row_top(&m, 61).min(max_scroll(&m));
+            assert!(expected < section_top(&m, 101));
+            show(m, Some(0), None);
+            scroll_to_row(61);
+            VIEW.with(|v| {
+                let v = v.borrow();
+                let v = v.as_ref().unwrap();
+                assert_eq!(v.section, 0, "the item belongs to Person, not the following folder");
+                assert_eq!(v.scroll, expected);
+                assert_eq!(v.target, expected);
+            });
+            scroll_to_row(101);
+            VIEW.with(|v| assert_eq!(v.borrow().as_ref().unwrap().section, 101));
+            VIEW.with(|v| *v.borrow_mut() = None);
+        }
+
+        #[test]
+        fn first_frame_starts_at_requested_folder_without_people_jump() {
+            VIEW.with(|v| *v.borrow_mut() = None);
+            let m = model();
+            let expected = section_top(&m, 101);
+            show(m, Some(101), None);
+            select(0, false);
+            VIEW.with(|v| {
+                let v = v.borrow();
+                let v = v.as_ref().unwrap();
+                assert_eq!(v.section, 101);
+                assert_eq!(v.scroll, expected);
+                assert_eq!(v.target, expected);
+                assert_eq!(v.selected, Some(0), "refresh the frame without changing the destination");
+            });
+            // Resizing/reloading the same query must keep manual navigation.
+            select(0, true);
+            let manual = VIEW.with(|v| {
+                let v = v.borrow();
+                let v = v.as_ref().unwrap();
+                assert_eq!(v.section, 0, "navigation still reveals the selected People photo");
+                assert!(v.scroll < expected);
+                v.scroll
+            });
+            show(model(), Some(101), None);
+            VIEW.with(|v| assert_eq!(v.borrow().as_ref().unwrap().scroll, manual));
+            VIEW.with(|v| *v.borrow_mut() = None);
+            show(model(), None, None);
+            VIEW.with(|v| assert_eq!(v.borrow().as_ref().unwrap().section, 0));
+            VIEW.with(|v| *v.borrow_mut() = None);
+        }
+
+        #[test]
+        fn folder_position_restores_a_photo_and_fraction_across_startup_and_retile() {
+            VIEW.with(|v| *v.borrow_mut() = None);
+            let position = FolderPosition { folder_path: "C:/Photos".into(), file_id: Some(7), selected_file_id: None, item_index: Some(3), within: 0.4 };
+            let m = model();
+            let expected = row_top(&m, 105) + row_h(&m, &m.groups[1]) * 0.4;
+            show(m, Some(101), Some(&position));
+            VIEW.with(|v| assert!((v.borrow().as_ref().unwrap().scroll - expected).abs() < 0.001));
+            let previous = model();
+            let groups = previous.groups.iter().map(|g| GroupedQueryGroup { group_id: g.group_id.clone(), label: g.label.clone(), count: g.count, size: g.size, row_index: g.row_index }).collect();
+            let resized = Arc::new(Model::new(previous.params.clone(), groups,
+                240, 260.0, 1.0, 256, previous.library_id.clone()));
+            let expected = row_top(&resized, 105) + row_h(&resized, &resized.groups[1]) * 0.4;
+            show(resized, None, None);
+            VIEW.with(|v| assert!((v.borrow().as_ref().unwrap().scroll - expected).abs() < 0.001));
+            let m = model();
+            assert_eq!(folder_position_y(&m, 101, None), section_top(&m, 101));
+            let missing = FolderPosition { folder_path: "C:/Missing".into(), ..position.clone() };
+            assert_eq!(folder_position_y(&m, 101, Some(&missing)), section_top(&m, 101));
+            let oversized = FolderPosition { item_index: Some(999), within: f64::NAN, ..position };
+            assert_eq!(folder_position_y(&m, 101, Some(&oversized)), row_top(&m, 106));
+            VIEW.with(|v| *v.borrow_mut() = None);
+        }
+
+        #[test]
+        fn window_resize_uses_anchor_captured_before_live_columns_change() {
+            VIEW.with(|v| *v.borrow_mut() = None);
+            let mut original = model();
+            Arc::get_mut(&mut original).unwrap().groups[1].count = 125;
+            show(original, Some(101), None);
+            RESIZE_ANCHOR.with(|a| *a.borrow_mut() = Some(("C:/Photos".into(),
+                Anchor { section: 101, item: Some(50), within: 0.675, y: 0 })));
+            let mut resized = model();
+            let m = Arc::get_mut(&mut resized).unwrap();
+            m.groups[1].count = 125;
+            m.cell = 265;
+            m.pitch = 285.0;
+            let expected = anchor_y(&resized, &Anchor { section: 101, item: Some(50), within: 0.675, y: 0 });
+            show(resized, None, None);
+            VIEW.with(|v| assert!((v.borrow().as_ref().unwrap().scroll - expected).abs() < 0.001));
+            RESIZE_ANCHOR.with(|a| assert!(a.borrow().is_none()));
+            VIEW.with(|v| *v.borrow_mut() = None);
+        }
+
+        #[test]
+        fn navigation_after_resize_supersedes_the_captured_folder_anchor() {
+            VIEW.with(|v| *v.borrow_mut() = None);
+            show(model(), Some(101), None);
+            RESIZE_ANCHOR.with(|a| *a.borrow_mut() = Some(("C:/Photos".into(),
+                Anchor { section: 101, item: Some(3), within: 0.4, y: 0 })));
+            scroll_to_row(0);
+            let mut resized = model();
+            let m = Arc::get_mut(&mut resized).unwrap();
+            m.cell = 265;
+            m.pitch = 285.0;
+            show(resized, None, None);
+            VIEW.with(|v| {
+                let v = v.borrow();
+                let view = v.as_ref().unwrap();
+                assert_eq!(view.section, 0);
+                assert_eq!(view.scroll, 0.0, "a newer person click must survive delayed retiling");
+            });
+            VIEW.with(|v| *v.borrow_mut() = None);
+        }
+
+        #[test]
+        fn background_warming_starts_at_destination_and_never_scans_whole_sections() {
+            let m = model();
+            assert_eq!(m.warm_ranges(101), vec![(102, 5), (1, WARM_PER_SECTION)]);
+            assert_eq!(m.warm_ranges(0), vec![(1, WARM_PER_SECTION), (102, 5)]);
+            assert_eq!(m.warm_ranges(104), m.warm_ranges(101));
+            assert!(m.warm_ranges(101).iter().map(|(_, n)| n).sum::<usize>() < m.total_rows);
+        }
+
+        #[test]
+        fn folder_position_is_optional_in_legacy_library_settings_and_round_trips() {
+            let old = serde_json::json!({ "id": 1, "folderId": 2, "folderPath": "C:/Photos", "selected": false });
+            let mut album: crate::t_config::AlbumState = serde_json::from_value(old).unwrap();
+            assert!(album.position.is_none());
+            album.position = Some(FolderPosition { folder_path: "C:/Photos".into(), file_id: Some(55), selected_file_id: Some(56), item_index: Some(40), within: 0.25 });
+            let saved = serde_json::to_value(&album).unwrap();
+            assert_eq!(saved["position"]["fileId"], 55);
+            assert_eq!(saved["position"]["itemIndex"], 40);
+            let restored: crate::t_config::AlbumState = serde_json::from_value(saved).unwrap();
+            assert_eq!(restored.position.unwrap().within, 0.25);
+        }
+    }
+
     // ---- layout (physical px) ----
     fn gap(m: &Model) -> f64 { 20.0 * m.scale }
-    fn header_h(m: &Model) -> f64 { 80.0 * m.scale }
+    fn header_h(m: &Model, g: &GroupedQueryGroup) -> f64 { Model::header_px(m, m.is_person_group(&g.group_id)) }
     fn client_size() -> (i32, i32) {
         let mut r = RECT::default();
         if let Some(h) = hwnd() { unsafe { let _ = GetClientRect(h, &mut r); } }
@@ -976,7 +1286,7 @@ mod win {
     fn section_height(m: &Model, g: &GroupedQueryGroup) -> f64 {
         let count = g.count;
         let rows = (count as usize).div_ceil(columns(m));
-        header_h(m) + rows as f64 * row_h(m, g) + gap(m)
+        header_h(m, g) + rows as f64 * row_h(m, g) + gap(m)
     }
     fn section_top(m: &Model, row_index: i64) -> f64 {
         let mut y = 0.0;
@@ -994,7 +1304,7 @@ mod win {
             if row_index <= g.row_index { return y; }
             if row_index <= g.row_index + g.count {
                 let i = (row_index - g.row_index - 1).max(0) as usize;
-                return y + header_h(m) + (i / columns(m)) as f64 * row_h(m, g);
+                return y + header_h(m, g) + (i / columns(m)) as f64 * row_h(m, g);
             }
             y += section_height(m, g);
         }
@@ -1043,8 +1353,8 @@ mod win {
             let rh = row_h(m, g);
             if y + sh >= scroll && y <= scroll + h {
                 headers.push((g.label.clone(), g.count, y - scroll, m.is_person_group(&g.group_id)));
-                let first_row = ((scroll - y - header_h(m)) / rh).floor().max(0.0) as usize;
-                let last_row = (((scroll + h - y - header_h(m)) / rh).ceil().max(0.0) as usize)
+                let first_row = ((scroll - y - header_h(m, g)) / rh).floor().max(0.0) as usize;
+                let last_row = (((scroll + h - y - header_h(m, g)) / rh).ceil().max(0.0) as usize)
                     .min((g.count as usize).div_ceil(cols));
                 let (a, b) = (first_row * cols, (last_row * cols).min(g.count as usize));
                 if a < b { ranges.push((g.row_index as usize + 1 + a, b - a)); }
@@ -1052,7 +1362,7 @@ mod win {
                 for i in a..b {
                     if let Some(Some(item)) = rows.get(g.row_index as usize + 1 + i) {
                         let x = (m.pitch - m.cell as f64) / 2.0 + (i % cols) as f64 * m.pitch;
-                        let ty = y - scroll + header_h(m) + (i / cols) as f64 * rh;
+                        let ty = y - scroll + header_h(m, g) + (i / cols) as f64 * rh;
                         tiles.push((item.clone(), x as i32, ty as i32));
                     }
                 }
@@ -1296,6 +1606,8 @@ mod win {
                 let top = y + (header_h - (px(14.0) + px(2.0) + row_h)) / 2;
                 let count = format!("{suggestions} {}", if suggestions == 1 { "suggestion" } else { "suggestions" });
                 text(dc, &count, RECT { left: right - px(300.0), top, right, bottom: top + px(14.0) }, small, false, 0xc2410c, true);
+                hit(RECT { left: right - text_width(dc, &count, small, false), top, right, bottom: top + px(14.0) },
+                    Hit::Header { person, label: label.clone(), action: "suggestions" });
                 let row = top + px(16.0);
                 let gap = px(4.0);
                 // Right to left: Ignore all, Confirm all, review this person's suggestions.
@@ -1326,7 +1638,7 @@ mod win {
     }
 
     /// Compose the whole visible grid into the frame. Returns its size.
-    unsafe fn compose() -> Option<(i32, i32)> { unsafe {
+    unsafe fn compose() -> Option<(i32, i32, bool)> { unsafe {
         let started = std::time::Instant::now();
         let (w, h) = client_size();
         if w <= 0 || h <= 0 { return None; }
@@ -1345,9 +1657,6 @@ mod win {
             let m = &view.model;
             cell = m.cell;
             cols = columns(m);
-            // Complete frame: fetch missing rows and decode missing tiles first.
-            let (_, _, ranges) = visible(m, view.scroll);
-            for (start, n) in ranges { m.load_rows(start, n); }
             let (headers, tiles, ranges) = visible(m, view.scroll);
             offset = view.scroll;
             expected = ranges.iter().map(|(_, n)| n).sum();
@@ -1356,7 +1665,13 @@ mod win {
             let pitch = (m.cell as f64 * 0.75).round() + gap(m);
             let screen = columns(m) * ((h as f64 / pitch).ceil() as usize + 1);
             m.tiles.lock().unwrap().capacity = screen * KEEP_SCREENS;
-            let cache = m.ensure_tiles(&items, usize::MAX, false);
+            let cache: std::collections::HashMap<_, _> = {
+                let mut tiles = m.tiles.lock().unwrap();
+                items.iter().filter_map(|item| {
+                    let key = (item.file_id, item.person.unwrap_or(0));
+                    tiles.get(&key).map(|tile| (key, tile))
+                }).collect()
+            };
             Model::queue_upgrades(m, &items);
             // Prefetch the band ahead of the scroll (and behind it), so the next frames draw from memory.
             let down = view.target >= view.scroll;
@@ -1366,8 +1681,8 @@ mod win {
             let wanted = {
                 let rows = m.rows.lock().unwrap();
                 let t = m.tiles.lock().unwrap();
-                band.iter().any(|&(s, n)| rows[s.min(rows.len())..(s + n).min(rows.len())].iter().flatten()
-                    .any(|i| !t.map.contains_key(&(i.file_id, i.person.unwrap_or(0)))))
+                band.iter().any(|&(s, n)| rows[s.min(rows.len())..(s + n).min(rows.len())].iter()
+                    .any(|slot| slot.as_ref().is_none_or(|i| !t.map.contains_key(&(i.file_id, i.person.unwrap_or(0))))))
             };
             if wanted { Model::prefetch(&view.model, band); }
             (cached, cached_mb) = { let t = m.tiles.lock().unwrap(); (t.map.len(), t.bytes() as f64 / 1048576.0) };
@@ -1408,12 +1723,18 @@ mod win {
                     }
                 }
                 if view.selected == Some(item.file_index) {
-                    let b = (3.0 * m.scale).round() as i32;
-                    let (l, t2, r, btm) = (tx - b, *y - b, tx + t.w as i32 + b, *y + t.h as i32 + b);
+                    let b = (2.0 * m.scale).round().max(1.0) as i32;
+                    let white = m.scale.round().max(1.0) as i32;
+                    let (ix, iy, iw, ih) = t.image_rect;
+                    let (l, t2) = (tx + ix as i32, *y + iy as i32);
+                    let (r, btm) = (l + iw as i32, t2 + ih as i32);
                     for py in t2.max(0)..btm.min(h) {
                         for px in l.max(0)..r.min(w) {
-                            if py < *y || py >= *y + t.h as i32 || px < tx || px >= tx + t.w as i32 {
+                            let edge = (px - l).min(r - 1 - px).min(py - t2).min(btm - 1 - py);
+                            if edge < b {
                                 buf[(py * w + px) as usize] = SELECTED;
+                            } else if edge < b + white {
+                                buf[(py * w + px) as usize] = 0x00ffffff;
                             }
                         }
                     }
@@ -1424,19 +1745,21 @@ mod win {
                 // with the review buttons while the person has suggestions.
                 let (count, suggestions) = match person { Some(p) => m.person_counts(p, count), None => (count, 0) };
                 let top = (y as i32).max(0);
-                let bottom = ((y + super::Model::header_px(m)) as i32).min(h);
+                let header_height = super::Model::header_px(m, person);
+                let bottom = ((y + header_height) as i32).min(h);
                 let fill = if suggestions > 0 { 0x00fff7ed } else { 0x00f7f7f7 };
                 for py in top..bottom { buf[(py * w) as usize..((py + 1) * w) as usize].fill(fill); }
                 if suggestions > 0 {
-                    for py in [y as i32, (y + super::Model::header_px(m)) as i32 - 1] {
+                    for py in [y as i32, (y + header_height) as i32 - 1] {
                         if py >= 0 && py < h { buf[(py * w) as usize..((py + 1) * w) as usize].fill(0x00fdba74); }
                     }
                     overlays.push(Overlay::Header { y: y as i32, person: person.unwrap_or(0), label: label.clone(), suggestions });
                 }
-                labels.push((label, count, y as i32, (16.0 * m.scale) as i32));
+                let label_y = y - if header_height < 80.0 * m.scale { 9.0 * m.scale } else { 0.0 };
+                labels.push((label, count, label_y as i32, (16.0 * m.scale) as i32));
             }
             scale = m.scale;
-            header = super::Model::header_px(m) as i32;
+            header = super::Model::header_px(m, Some(0)) as i32;
             controls = controls_h(m) as i32;
         });
         SetBkMode(dc, TRANSPARENT);
@@ -1481,7 +1804,7 @@ mod win {
         });
         super::trace(format_args!("compose {w}x{h} cell={cell} cols={cols} ms={:.1} scroll={offset:.1} visible={expected} drawn={drawn} cached={cached} cached_mb={cached_mb:.0}",
             started.elapsed().as_secs_f64() * 1000.0));
-        Some((w, h))
+        Some((w, h, expected > 0))
     } }
 
     /// Copy the last composed frame into a capture DC (PrintWindow).
@@ -1512,7 +1835,14 @@ mod win {
             WM_PAINT => {
                 let mut ps = PAINTSTRUCT::default();
                 let hdc = BeginPaint(hwnd, &mut ps);
-                if let Some((w, h)) = compose() { present(hwnd, hdc, w, h); }
+                if let Some((w, h, viewport)) = compose() {
+                    present(hwnd, hdc, w, h);
+                    if viewport && IsWindowVisible(hwnd).as_bool() {
+                        VIEW.with(|v| if let Some(view) = v.borrow().as_ref() {
+                            Model::fill_in_background(view.model.clone(), view.section);
+                        });
+                    }
+                }
                 let _ = EndPaint(hwnd, &ps);
                 LRESULT(0)
             }
@@ -1626,13 +1956,27 @@ mod win {
 }
 
 impl Model {
-    fn header_px(m: &Model) -> f64 { 80.0 * m.scale }
+    fn header_px(m: &Model, person: Option<i64>) -> f64 {
+        if m.params.folders_all && person.is_none() { 62.0 * m.scale } else { 80.0 * m.scale }
+    }
 }
 
 #[cfg(test)]
 mod date_label_tests {
     use super::*;
     use chrono::TimeZone;
+
+    #[test]
+    fn compact_folder_headers_preserve_people_and_calendar_spacing() {
+        let mut params = QueryParams::default();
+        params.folders_all = true;
+        params.people_all = true;
+        let m = Model::new(params, vec![], 100, 120.0, 1.0, 128, String::new());
+        assert_eq!(Model::header_px(&m, None), 62.0);
+        assert_eq!(Model::header_px(&m, Some(42)), 80.0);
+        let calendar = Model::new(QueryParams::default(), vec![], 100, 120.0, 1.5, 128, String::new());
+        assert_eq!(Model::header_px(&calendar, None), 120.0);
+    }
 
     #[test]
     fn date_sections_read_as_the_page_writes_them_and_are_never_people() {

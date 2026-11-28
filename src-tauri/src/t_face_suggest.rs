@@ -28,6 +28,9 @@ const PICASA_TO_DET_W: f32 = 0.615;
 const PICASA_TO_DET_H: f32 = 0.664;
 const PICASA_TO_DET_DY: f32 = 0.046;
 
+const SUGGESTION_TIMESTAMP_BACKFILL_SQL: &str =
+    "UPDATE faces INDEXED BY idx_faces_suggested_person_id SET suggested_at = 1 WHERE suggested_person_id IS NOT NULL AND suggested_at IS NULL";
+
 /// Additive schema for suggestions. Safe to run on every start.
 pub fn migrate(conn: &Connection) -> Result<(), String> {
     for column in [
@@ -55,13 +58,17 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
         }
     }
     conn.execute(
-        "UPDATE faces SET suggested_at = 1 WHERE suggested_person_id IS NOT NULL AND suggested_at IS NULL",
+        "CREATE INDEX IF NOT EXISTS idx_faces_suggested_person_id ON faces(suggested_person_id)",
+        [],
+    )
+    .map_err(|e| e.to_string())?;
+    conn.execute(
+        SUGGESTION_TIMESTAMP_BACKFILL_SQL,
         [],
     )
     .map_err(|e| e.to_string())?;
     conn.execute_batch(
-        "CREATE INDEX IF NOT EXISTS idx_faces_suggested_person_id ON faces(suggested_person_id);
-         CREATE TABLE IF NOT EXISTS face_rejections (
+        "CREATE TABLE IF NOT EXISTS face_rejections (
              face_id INTEGER NOT NULL,
              person_id INTEGER NOT NULL,
              created_at INTEGER,
@@ -913,6 +920,26 @@ mod tests {
         conn.prepare("SELECT id, suggested_person_id FROM faces WHERE suggested_person_id IS NOT NULL ORDER BY id")
             .unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap()
             .collect::<Result<_, _>>().unwrap()
+    }
+
+    #[test]
+    fn people_suggestion_migration_backfills_missing_times_without_scanning_wide_faces() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE faces (id INTEGER PRIMARY KEY, suggested_person_id INTEGER,
+            suggested_at INTEGER, embedding BLOB);
+            INSERT INTO faces(id, suggested_person_id, suggested_at) VALUES
+                (1,NULL,NULL), (2,1,NULL), (3,-1,NULL), (4,0,NULL), (5,2,123), (6,NULL,456);
+            UPDATE faces SET embedding = zeroblob(262144);").unwrap();
+        migrate(&conn).unwrap();
+        migrate(&conn).unwrap();
+        let times = conn.prepare("SELECT suggested_at FROM faces ORDER BY id").unwrap()
+            .query_map([], |row| row.get::<_, Option<i64>>(0)).unwrap()
+            .collect::<Result<Vec<_>, _>>().unwrap();
+        assert_eq!(times, vec![None, Some(1), Some(1), Some(1), Some(123), Some(456)]);
+        let plan = conn.prepare(&format!("EXPLAIN QUERY PLAN {SUGGESTION_TIMESTAMP_BACKFILL_SQL}")).unwrap()
+            .query_map([], |row| row.get::<_, String>(3)).unwrap()
+            .collect::<Result<Vec<_>, _>>().unwrap();
+        assert!(plan.iter().any(|step| step.contains("SEARCH faces USING INDEX idx_faces_suggested_person_id")), "{plan:?}");
     }
 
     #[test]

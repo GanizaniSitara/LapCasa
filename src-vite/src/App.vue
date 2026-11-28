@@ -6,15 +6,18 @@
     <router-view />
     <ToastContainer />
     <GpuAcceleration prompt />
+    <ModelDownloads prompt />
   </template>
 </template>
  
 <script setup>
 import { ref, watch, onMounted, onUnmounted, nextTick } from 'vue';
 import { emit } from '@tauri-apps/api/event';
+import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
 import { restoreStateCurrent, StateFlags } from '@tauri-apps/plugin-window-state';
 import { useConfigStore } from '@/stores/configStore';
+import { SIDEBAR, LIB_ITEM } from '@/common/constants';
 import { useLibraryStore } from '@/stores/libraryStore';
 import { useUIStore } from '@/stores/uiStore';
 import { clearIndexRecoveryInfo, getAppConfig } from '@/common/api';
@@ -22,17 +25,23 @@ import { isMac, setTheme, SCALE_VALUES, isEditableTarget } from '@/common/utils'
 import { matchesShortcut } from '@/common/shortcuts';
 import ToastContainer from '@/components/ToastContainer.vue';
 import GpuAcceleration from '@/components/GpuAcceleration.vue';
+import ModelDownloads from '@/components/ModelDownloads.vue';
 
 const libConfig = useLibraryStore();
 const isReady = ref(false);
 const config = useConfigStore();
+const uiStore = useUIStore();
 let unlistenMainCloseRequested = null;
 let isHandlingMainClose = false;
 
-// Auto-save library state when any config changes
-watch(() => libConfig.$state, () => {
+let librarySaveTimer = null;
+watch(() => {
+  const { index, ...state } = libConfig.$state;
+  return [state, index.status, index.albumQueue, index.pausedAlbumIds, index.albumName];
+}, () => {
   if (libConfig._initialized) {
-    libConfig.save();
+    clearTimeout(librarySaveTimer);
+    librarySaveTimer = setTimeout(() => libConfig.save(), 1000);
   }
 }, { deep: true });
 
@@ -49,6 +58,7 @@ watch(
 onMounted(async () => {
   const win = getCurrentWebviewWindow();
   if (win.label === 'main') {
+    uiStore.startupPresented = false;
     window.addEventListener('keydown', handleKeyDown, { capture: true });
     applyMainWindowScale(Number(config.settings.scale || 1));
     if (import.meta.env.PROD) {
@@ -77,6 +87,7 @@ onMounted(async () => {
               }
               // Normal close → clear recovery trace (crash leaves it intact)
               await clearIndexRecoveryInfo();
+              await uiStore.flushFolderPosition?.();
               await libConfig.save();
             }
           } finally {
@@ -96,6 +107,7 @@ onMounted(async () => {
             libConfig.index.status = 2;
           }
           await clearIndexRecoveryInfo();
+          await uiStore.flushFolderPosition?.();
           await libConfig.save();
         }
       });
@@ -107,6 +119,9 @@ onMounted(async () => {
 
   // Initialize library state from backend
   try {
+    if (win.label === 'main') {
+      await invoke('startup_library_loading').catch(error => console.error('[App] Startup status:', error));
+    }
     const appConfig = await getAppConfig();
     config.settings.processLibraryInBackground = appConfig?.process_library_in_background === true;
     await libConfig.init();
@@ -114,16 +129,47 @@ onMounted(async () => {
     console.error('[App] Library initialization failed:', error);
     // Continue anyway - user can retry from UI
   } finally {
+    if (win.label === 'main') {
+      config.main.sidebarIndex = SIDEBAR.ALBUM;
+      libConfig.activePane = 'main';
+      libConfig.library.item = LIB_ITEM.ALL;
+    }
+    // Restore normal geometry before mounting; presentation flags wait for positioned content.
+    if (win.label === 'main') {
+      try {
+        await restoreStateCurrent(StateFlags.ALL & ~(StateFlags.VISIBLE | StateFlags.MAXIMIZED | StateFlags.FULLSCREEN));
+      } catch (error) {
+        console.error('[App] Window state restoration failed:', error);
+      }
+      await invoke('startup_library_loading', { stage: 'preparing' }).catch(error => console.error('[App] Startup status:', error));
+    }
     isReady.value = true;
     // Show window after everything is loaded (main window only)
     if (win.label === 'main') {
       await nextTick();
+      // Settings are ready before Content's asynchronous query and initial jump.
+      // Keep the existing splash until the first destination is in place.
+      if (libConfig._initialized && !uiStore.startupContentReady) {
+        await new Promise(resolve => {
+          const stop = watch(() => uiStore.startupContentReady, ready => {
+            if (ready) { stop(); resolve(); }
+          });
+        });
+      }
+      await nextTick();
+      await invoke('startup_library_loading', { stage: 'presenting' }).catch(error => console.error('[App] Startup status:', error));
       try {
-        await restoreStateCurrent(StateFlags.ALL & ~StateFlags.VISIBLE);
+        // Maximizing/fullscreen can make a hidden window visible on Windows.
+        await restoreStateCurrent(StateFlags.MAXIMIZED | StateFlags.FULLSCREEN);
       } catch (error) {
-        console.error('[App] Window state restoration failed:', error);
+        console.error('[App] Window presentation restoration failed:', error);
       }
       await win.show();
+      await win.unminimize();
+      // Keep the independent startup card until the main view has painted.
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      await invoke('startup_finished').catch(error => console.error('[App] Startup handoff:', error));
+      uiStore.startupPresented = true;
     }
   }
 });

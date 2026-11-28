@@ -142,28 +142,38 @@ where
 type DecodeJob = Box<dyn FnOnce() + Send>;
 
 struct DecodeQueue {
-    state: std::sync::Mutex<(usize, Vec<DecodeJob>)>,
+    state: std::sync::Mutex<(usize, std::collections::VecDeque<DecodeJob>)>,
 }
 
 impl DecodeQueue {
     const fn new() -> Self {
-        Self { state: std::sync::Mutex::new((0, Vec::new())) }
+        Self { state: std::sync::Mutex::new((0, std::collections::VecDeque::new())) }
+    }
+
+    const CAPACITY: usize = 256;
+
+    fn enqueue(queue: &mut std::collections::VecDeque<DecodeJob>, job: DecodeJob) {
+        if queue.len() == Self::CAPACITY {
+            // Dropping the oneshot sender wakes the waiting protocol response.
+            queue.pop_front();
+        }
+        queue.push_back(job);
     }
 
     async fn run<F, R>(&'static self, work: F) -> Result<R, String>
     where F: FnOnce() -> R + Send + 'static, R: Send + 'static {
         let (send, receive) = tokio::sync::oneshot::channel();
         {
-            let mut state = self.state.lock().map_err(|e| e.to_string())?;
-            state.1.push(Box::new(move || { let _ = send.send(work()); }));
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            Self::enqueue(&mut state.1, Box::new(move || { let _ = send.send(work()); }));
             if state.0 < 8 {
                 state.0 += 1;
                 tauri::async_runtime::spawn_blocking(move || loop {
                     let job = {
-                        let mut state = self.state.lock().unwrap();
+                        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
                         // Requests from the current viewport arrive last. Do not
                         // make them wait behind photos already scrolled past.
-                        match state.1.pop() {
+                        match state.1.pop_back() {
                             Some(job) => job,
                             None => { state.0 -= 1; return; }
                         }
@@ -186,13 +196,34 @@ where
     DECODERS.run(work).await
 }
 
+pub(crate) fn enhanced_thumbnail(data: Vec<u8>, edits: Option<&str>) -> Vec<u8> {
+    let Some(edits) = edits.filter(|edits| crate::t_enhance::is_auto_enhance_active(edits)) else { return data };
+    let (preset,denoise) = crate::t_enhance::lucky_settings(edits);
+    // The result depends only on the recipe's preset and its input bytes.
+    let key = (blake3::hash(&data), preset, denoise);
+    type Cache = std::collections::VecDeque<((blake3::Hash, u8, bool), Vec<u8>)>;
+    static CACHE: std::sync::Mutex<Cache> = std::sync::Mutex::new(Cache::new());
+    if let Some((_, bytes)) = CACHE.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(k, _)| *k == key) {
+        return bytes.clone();
+    }
+    let Ok(rendered) = crate::t_enhance::apply_auto_enhance_to_bytes_with_preset(&data, preset, denoise) else { return data };
+    const BYTE_LIMIT: usize = 32 * 1024 * 1024;
+    if rendered.len() <= BYTE_LIMIT {
+        let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut bytes = rendered.len() + cache.iter().map(|(_, value)| value.len()).sum::<usize>();
+        while cache.len() >= 128 || bytes > BYTE_LIMIT {
+            if let Some((_, evicted)) = cache.pop_front() { bytes -= evicted.len(); }
+        }
+        cache.push_back((key, rendered.clone()));
+    }
+    rendered
+}
+
 async fn thumbnail_response(file_id: i64, library_id: String, kind: &'static str) -> http::Response<Vec<u8>> {
     // Cache hits must not queue behind decodes of photos already scrolled past.
     let cached = thumbnail_work(move || {
         crate::t_thumb_cache::get(file_id).map(|data| {
-            image_response(if crate::t_enhance::is_file_auto_enhanced(file_id) {
-                crate::t_enhance::apply_auto_enhance_to_bytes_for_file(&data, Some(file_id)).unwrap_or(data)
-            } else { data })
+            image_response(enhanced_thumbnail(data, crate::t_enhance::file_edits(file_id).as_deref()))
         })
     }).await;
     match cached {
@@ -203,16 +234,14 @@ async fn thumbnail_response(file_id: i64, library_id: String, kind: &'static str
     let mut trace = ThumbnailTrace::new(file_id, kind);
     thumbnail_decode_work(move || {
         trace.mark("executor_wait", 0);
-        let has_auto_enhance = crate::t_enhance::is_file_auto_enhanced(file_id);
+        let edits = crate::t_enhance::file_edits(file_id);
         trace.mark("edit_lookup", 0);
         let data = grid_thumbnail(file_id, &library_id, &mut |step, len| trace.mark(step, len));
         match data {
-            Some(data) => image_response(if has_auto_enhance {
-                crate::t_enhance::apply_auto_enhance_to_bytes_for_file(&data, Some(file_id)).unwrap_or(data)
-            } else { data }),
+            Some(data) => image_response(enhanced_thumbnail(data, edits.as_deref())),
             None => text_response(http::StatusCode::NOT_FOUND, "thumbnail not found"),
         }
-    }).await.unwrap_or_else(|error| text_response(http::StatusCode::INTERNAL_SERVER_ERROR, &error))
+    }).await.unwrap_or_else(|error| text_response(http::StatusCode::SERVICE_UNAVAILABLE, &error))
 }
 
 /// A grid tile's thumbnail bytes (before auto-enhance): the slab cache, else the library's
@@ -395,21 +424,20 @@ pub fn register_protocols(builder: Builder<Wry>) -> Builder<Wry> {
                 let orientation = file.e_orientation.unwrap_or(1) as i32;
 
                 let response = if full {
-                    match t_image::get_file_image_bytes_cached(
-                        &file_path,
-                        prefer_embedded_raw_preview,
-                    )
-                    .await
-                    {
-                        Ok(data) => {
-                            let final_data = if has_auto_enhance {
-                                crate::t_enhance::apply_auto_enhance_to_bytes_for_file(&data, Some(file_id)).unwrap_or(data)
-                            } else {
-                                data
-                            };
-                            image_response(final_data)
-                        }
-                        Err(_) => text_response(http::StatusCode::NOT_FOUND, "preview not found"),
+                    static FULL_PREVIEWS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+                    let permit = FULL_PREVIEWS.acquire().await.expect("preview semaphore stays open");
+                    match tauri::async_runtime::spawn_blocking(move || {
+                        let _permit = permit;
+                        let data = tauri::async_runtime::block_on(t_image::get_file_image_bytes_cached(
+                            &file_path, prefer_embedded_raw_preview,
+                        ))?;
+                        Ok::<_, String>(if has_auto_enhance {
+                            crate::t_enhance::apply_auto_enhance_to_bytes_for_file(&data, Some(file_id)).unwrap_or(data)
+                        } else { data })
+                    }).await {
+                        Ok(Ok(data)) => image_response(data),
+                        Ok(Err(_)) => text_response(http::StatusCode::NOT_FOUND, "preview not found"),
+                        Err(_) => text_response(http::StatusCode::INTERNAL_SERVER_ERROR, "preview worker failed"),
                     }
                 } else {
                     match t_image::get_or_create_preview_image(
@@ -449,6 +477,18 @@ mod tests {
     }
     use std::sync::{Arc, atomic::{AtomicBool, AtomicUsize, Ordering}};
     use std::time::Duration;
+
+    #[test]
+    fn decode_queue_evicts_oldest_and_wakes_waiter() {
+        let mut queue = std::collections::VecDeque::new();
+        let (sender, mut receiver) = tokio::sync::oneshot::channel::<()>();
+        DecodeQueue::enqueue(&mut queue, Box::new(move || { let _ = sender.send(()); }));
+        for _ in 0..DecodeQueue::CAPACITY {
+            DecodeQueue::enqueue(&mut queue, Box::new(|| {}));
+        }
+        assert_eq!(queue.len(), DecodeQueue::CAPACITY);
+        assert_eq!(receiver.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Closed));
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn newest_thumbnail_overtakes_the_scrolled_past_backlog() {

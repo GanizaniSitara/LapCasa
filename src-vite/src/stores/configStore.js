@@ -20,7 +20,7 @@ export const useConfigStore = defineStore('configStore', {
 
     leftPanel: {
       show: true,                 // left content panel expanded: folders shown in a fresh profile (LAP-105)
-      width: 320,                 // left pane width
+      width: 268,                 // fits all ten 24px navigation icons, gaps and padding
     },
 
     collectionTray: {
@@ -127,6 +127,7 @@ export const useConfigStore = defineStore('configStore', {
 
       // navigation settings
       folderSort: 0,              // folder_sort_options: 0=name asc, 1=name desc, 2=date asc(oldest first), 3=date desc(newest first)
+      folderDisplay: 'compact',   // compact | tree (sidebar presentation only)
       calendarSort: 0,            // 0=taken asc, 1=taken desc, 2=created asc, 3=created desc, 4=modified asc, 5=modified desc
       categorySort: 0,            // category_sort_options: 0=name asc, 1=name desc, 2=count asc, 3=count desc
       showSubfolderFiles: false,  // show subfolder files (in album folder view)
@@ -425,5 +426,10 @@ export const useConfigStore = defineStore('configStore', {
     },
 
   },
-  persist: true
+  persist: {
+    afterHydrate: ({ store }) => {
+      // Keep every icon on one row; preserve saved widths above the new minimum.
+      if (store.leftPanel.width === 320 || store.leftPanel.width < 268) store.leftPanel.width = 268;
+    },
+  }
 });

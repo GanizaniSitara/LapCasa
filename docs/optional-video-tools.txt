@@ -1,21 +1,37 @@
-Optional FFmpeg video tools
+Optional FFmpeg media tools
 
-The public Windows ZIP does not contain FFmpeg or ffprobe. They are separate
-programs with their own terms; obtain them directly from a provider if needed.
-The app does not automatically download or install these programs.
-Official project/download information: https://ffmpeg.org/download.html
-Windows build provider: https://www.gyan.dev/ffmpeg/builds/
+The public package contains no FFmpeg or ffprobe executables. Ordinary JPEG
+browsing, text search and supported native photo editing work without them.
 
-After reviewing your chosen provider's terms, extract the tools yourself.
-Create an ffmpeg folder beside lap-casa.exe and place the binaries there as:
-  ffmpeg/ffmpeg-x86_64-pc-windows-msvc.exe
-  ffmpeg/ffprobe-x86_64-pc-windows-msvc.exe
-These are the app's expected names; rename the extracted ffmpeg.exe and
-ffprobe.exe accordingly. Keep other required files from your chosen provider
-if using a shared build. Restart LapCasa after changing the tools.
+On Windows x64, files that need the optional decoder show placeholders without
+launching a missing executable or waiting for a process timeout. A non-blocking
+first-use notice offers Download or Not now. Not now is remembered across restarts;
+the tools remain available from Settings > Search > Model downloads.
 
-Without these tools, video processing and FFmpeg-backed image formats are
-unavailable; native supported photo browsing/search/editing remain available.
-Not every codec/format/provider version has been tested.
-Collected FFmpeg notices in third-party are reference/build provenance;
-they do not mean FFmpeg binaries are shipped in this public package.
+Download first opens licence review. Nothing is fetched before explicit acceptance.
+Publisher: Gyan Doshi, https://www.gyan.dev/ffmpeg/builds/
+Pinned build: FFmpeg 8.1.2 essentials, Windows x64, GPL-3.0-or-later.
+Archive size: 109,728,040 bytes (109.7 MB); installed executables about 203.6 MB.
+Source/build information and GPL terms are linked and shown before acceptance.
+The catalogue contains the exact archive URL, size, SHA-256 and member hashes.
+
+Downloads use the existing consent-managed model downloader: progress, Cancel,
+size/checksum validation, temporary staging and atomic publication with a local
+licence receipt. Only the two fixed verified executables are extracted. Corrupt
+or interrupted attempts never activate tools; retry from Settings. No PATH or
+system installation changes are made. No photos or filenames leave the computer.
+
+Tools install under the current profile's tools/packs/ffmpeg/<revision> directory.
+Upgrade policy: previous bundled or PATH executables are not migrated or executed
+on Windows x64. Review the pinned download once instead. Model pack identities
+and installation directories are unchanged.
+
+After installation, missing-decoder placeholders in the current library regenerate
+sequentially and refresh in place. Other libraries retry those placeholders when
+browsed. No restart or full rescan is required. Actual decoding errors remain cached
+rather than retried endlessly.
+
+Managed downloads are currently Windows x64 only. Other platforms report that
+limitation. No claim is made that every codec or format has been tested.
+Historical FFmpeg notices in third-party are reference/build provenance only;
+they do not mean executable binaries are shipped in the public package.

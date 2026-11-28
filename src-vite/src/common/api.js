@@ -115,9 +115,9 @@ export async function getDbStorageInfo() {
   return [];
 }
 
-export async function backupDatabases(libraryIds, destPath) {
+export async function backupCatalogue(destPath) {
   try {
-    return await invoke('backup_databases', { libraryIds, destPath });
+    return await invoke('backup_catalogue', { destPath });
   } catch (error) {
     console.error('Failed to backup databases:', error);
     throw error;
@@ -133,80 +133,11 @@ export async function parseBackupFile(path) {
   }
 }
 
-export async function restoreDatabases(backupPath, selections) {
+export async function restoreCatalogue(backupPath, entryName) {
   try {
-    return await invoke('restore_databases', { backupPath, selections });
+    return await invoke('restore_catalogue', { backupPath, entryName });
   } catch (error) {
     console.error('Failed to restore databases:', error);
-    throw error;
-  }
-}
-
-// add a new library
-export async function addLibrary(name) {
-  try {
-    const library = await invoke('add_library', { name });
-    if (library) {
-      return library;
-    }
-  } catch (error) {
-    console.error('Failed to add library:', error);
-    throw error;
-  }
-  return null;
-}
-
-// edit library name
-export async function editLibrary(id, name) {
-  try {
-    await invoke('edit_library', { id, name });
-    return true;
-  } catch (error) {
-    console.error('Failed to edit library:', error);
-    throw error;
-  }
-}
-
-// remove a library (also deletes the database file)
-export async function removeLibrary(id) {
-  try {
-    await invoke('remove_library', { id });
-    return true;
-  } catch (error) {
-    console.error('Failed to remove library:', error);
-    throw error;
-  }
-}
-
-// hide a library
-export async function hideLibrary(id, hidden) {
-  try {
-    await invoke('hide_library', { id, hidden });
-    return true;
-  } catch (error) {
-    console.error('Failed to hide library:', error);
-    throw error;
-  }
-}
-
-// reorder libraries
-export async function reorderLibraries(ids) {
-  try {
-    await invoke('reorder_libraries', { ids });
-    return true;
-  } catch (error) {
-    console.error('Failed to reorder libraries:', error);
-    throw error;
-  }
-}
-
-// switch to a different library
-export async function switchLibrary(id) {
-  try {
-    await invoke('switch_library', { id });
-    return true;
-  } catch (error) {
-    console.error('Failed to switch library:', error);
     throw error;
   }
 }
@@ -509,7 +440,7 @@ export async function openFilesWithApp(filePaths, appPath) {
   }
 }
 
-// Send to > Email: a Mailkeep draft with the photos attached as shown, edits rendered (never sent);
+// Send to > Email: a draft in the default mail client with the photos attached as shown, edits rendered (never sent);
 // returns the draft id
 export async function emailFilesDraft(fileIds) {
   return await invoke('email_files_draft', { fileIds });
@@ -2463,8 +2394,8 @@ export async function nativeGridPlace(rect, holes = []) {
     console.error('nativeGridPlace error:', error);
   }
 }
-export async function nativeGridShow(params, tile, faceSize, libraryId) {
-  try { await invoke('native_grid_show', { params, tile, faceSize, libraryId }); } catch (error) { console.error('nativeGridShow error:', error); }
+export async function nativeGridShow(params, tile, faceSize, libraryId, initialRowIndex, initialPosition) {
+  try { await invoke('native_grid_show', { params, tile, faceSize, libraryId, initialRowIndex, initialPosition }); } catch (error) { console.error('nativeGridShow error:', error); }
 }
 // LAP-064: re-read the native grid's rows after a scan added files (keeps the scroll position);
 // with a folder path, bring that folder into view if it now has a section. True when it did.
@@ -2472,8 +2403,12 @@ export async function nativeGridRefresh(focus = null) {
   try { return await invoke('native_grid_refresh', { focus }); } catch (error) { console.error('nativeGridRefresh error:', error); return false; }
 }
 
-export async function nativeGridScrollTo(rowIndex) {
-  try { await invoke('native_grid_scroll_to', { rowIndex }); } catch (error) { console.error('nativeGridScrollTo error:', error); }
+export async function nativeGridScrollTo(rowIndex, position) {
+  try { await invoke('native_grid_scroll_to', { rowIndex, position }); } catch (error) { console.error('nativeGridScrollTo error:', error); }
+}
+
+export async function nativeGridSelect(fileIndex, ensureVisible = true) {
+  try { await invoke('native_grid_select', { fileIndex, ensureVisible }); } catch (error) { console.error('nativeGridSelect error:', error); }
 }
 // The page's scrollbar moves the native grid: ratio is 0..1 of its scroll range.
 export async function nativeGridScrollRatio(ratio) {

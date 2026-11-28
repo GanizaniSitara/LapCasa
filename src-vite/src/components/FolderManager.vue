@@ -202,7 +202,7 @@
 //   root (albums nested inside it are merged into it) and scans it right away.
 // - A folder inside an album root: Scan Always / Scan Once / Remove set a rule
 //   that its subfolders inherit; Remove hides it and stops scanning it.
-// - An album root: Remove takes the whole album out of LapCasa's catalog.
+// - An album root: Remove excludes it without discarding People or edits.
 // Edits are staged and applied on OK. Nothing here deletes or moves files on
 // disk, and nothing here ever removes a library.
 import { ref, computed, nextTick, onMounted } from 'vue';
@@ -218,7 +218,6 @@ import {
   listFolderTree,
   listDrives,
   addAlbumRoot,
-  removeAlbum,
   getFolderRules,
   setFolderRule,
   getFolderFacesExcluded,
@@ -246,7 +245,6 @@ interface TreeNode {
 }
 type Op =
   | { kind: 'add'; path: string; mode: 'always' | 'once' }
-  | { kind: 'removeRoot'; path: string }
   | { kind: 'rule'; path: string; mode: Mode };
 interface FolderFlags { faces: boolean; search: boolean }
 
@@ -507,10 +505,6 @@ const stageLocal = (op: Op) => {
     roots.value.push({ id: 0, path: op.path, key, name: rootName(op.path) });
     rules.value = rules.value.filter(rule => rule.key !== key);
     if (op.mode === 'once') rules.value.push({ path: op.path, key, mode: 'once' });
-  } else if (op.kind === 'removeRoot') {
-    const key = normKey(op.path);
-    roots.value = roots.value.filter(root => root.key !== key);
-    rules.value = rules.value.filter(rule => !within(key, rule.key));
   } else {
     applyRuleLocal(op.path, op.mode);
   }
@@ -560,13 +554,9 @@ const chooseMode = (mode: Mode) => {
 
 const removeConfirmMessage = computed(() => {
   const node = selected.value;
-  if (node && isRoot(node.path)) {
-    return `Remove "${node.name}" from LapCasa?\n\n`
-      + 'Its photos and LapCasa\'s information about them (people, tags, ratings kept in LapCasa) leave the catalog. '
-      + 'Files on your disk are NOT deleted, and you can add the folder again at any time.';
-  }
   return `Remove "${node?.name}" and its subfolders from LapCasa?\n\n`
     + 'Its photos will be hidden and the folder will no longer be scanned. '
+    + 'People, edits, tags, ratings and album membership are remembered. '
     + 'Files on your disk are NOT deleted, and you can set the folder back to Scan Always at any time.';
 });
 
@@ -581,7 +571,7 @@ const confirmRemove = () => {
     loadData();
     return;
   }
-  stageLocal(isRoot(node.path) ? { kind: 'removeRoot', path: node.path } : { kind: 'rule', path: node.path, mode: 'exclude' });
+  stageLocal({ kind: 'rule', path: node.path, mode: 'exclude' });
 };
 
 const cancelRemove = () => {
@@ -630,20 +620,14 @@ const clickOk = async () => {
         if (id > 0) { addedIds.push(id); scanIds.add(id); }
         for (const merged of result?.merged_album_ids || []) { removedIds.add(Number(merged)); scanIds.delete(Number(merged)); }
         live = (await getAllAlbums()) || [];
-      } else if (op.kind === 'removeRoot') {
-        progressText.value = `Removing ${op.path}...`;
-        const id = albumIdFor(op.path);
-        if (id > 0 && normKey(live.find(a => Number(a.id) === id)?.path || '') === normKey(op.path)) {
-          if ((await removeAlbum(id)) === null) throw new Error(`Could not remove ${op.path}`);
-          removedIds.add(id);
-          scanIds.delete(id);
-        }
-        await setFolderRule(op.path, null); // drop rules left under the old root
-        live = (await getAllAlbums()) || [];
       } else {
         await setFolderRule(op.path, op.mode);
         const id = albumIdFor(op.path);
         if (op.mode !== 'exclude' && id > 0) scanIds.add(id);
+        if (op.mode === 'exclude' && isRoot(op.path) && id > 0) {
+          removedIds.add(id); // Leave the scan queue; retain the catalogue records.
+          scanIds.delete(id);
+        }
       }
     }
     for (const [path, edit] of Object.entries(flagEdits.value)) {

@@ -35,8 +35,7 @@ pub struct PlainMatches {
     pub scan_ms: f64,
 }
 
-/// Both callers use this read-only engine. Dates and named people remain hard
-/// constraints when the remaining description is matched against pictures.
+/// Both callers use this read-only engine. Explicit filters constrain pictures.
 pub fn plain_matches(conn: &Connection, options: &SearchOptions, models: &std::path::Path) -> Result<PlainMatches, String> {
     plain_matches_with_encoder(conn, options, |query| crate::t_advanced_ai::encode_clip_text_query(models, query))
 }
@@ -51,6 +50,76 @@ pub fn plain_text_ids(conn: &Connection, options: &SearchOptions) -> Result<Vec<
     let ids = stmt.query_map(rusqlite::params_from_iter(values.iter()), |r| r.get(0)).map_err(|e| e.to_string())?
         .collect::<Result<Vec<i64>,_>>().map_err(|e| e.to_string())?;
     Ok(ids)
+}
+
+#[derive(Clone, serde::Serialize)]
+pub struct MatchReason {
+    pub source: &'static str,
+    pub field: &'static str,
+    pub value: String,
+    pub terms: Vec<String>,
+}
+
+/// Explain only the already matched IDs; never open photos or run a model.
+pub fn text_match_reasons(conn: &Connection, options: &SearchOptions, ids: &[i64]) -> Result<std::collections::HashMap<i64, Vec<MatchReason>>, String> {
+    use std::collections::HashMap;
+    let terms = options.query.split_whitespace().map(str::to_ascii_lowercase).collect::<Vec<_>>();
+    let mut reasons: HashMap<i64, Vec<MatchReason>> = HashMap::new();
+    if terms.is_empty() || ids.is_empty() { return Ok(reasons); }
+    let ids = serde_json::to_string(ids).map_err(|e| e.to_string())?;
+    let mut add = |id, source, field, value: String| {
+        let lower = value.to_ascii_lowercase();
+        let position_for = |term: &str| lower.find(term).or_else(|| is_calendar_word(term).then(|| lower.find(&term.replace('-', "_"))).flatten());
+        let matching = terms.iter().filter(|term| position_for(term).is_some()).cloned().collect::<Vec<_>>();
+        if matching.is_empty() { return; }
+        let position = matching.iter().filter_map(|term| position_for(term)).min().unwrap_or(0);
+        let start = value.char_indices().map(|(i,_)|i).take_while(|i| *i <= position.saturating_sub(40)).last().unwrap_or(0);
+        let end = value[start..].char_indices().nth(180).map(|(i,_)|start+i).unwrap_or(value.len());
+        let snippet = format!("{}{}{}", if start>0 {"…"} else {""}, &value[start..end], if end<value.len() {"…"} else {""});
+        reasons.entry(id).or_default().push(MatchReason {source,field,value:snippet,terms:matching});
+    };
+    let fields = [("file","Filename"),("folder","Folder"),("comment","Comment"),("ocr","Text in photo"),
+        ("object","Recognised objects"),("scene","Detected scene/place"),("location","Location"),("location","Region"),("location","Country"),
+        ("camera","Camera make"),("camera","Camera model"),("camera","Lens model")];
+    let mut stmt = conn.prepare(&format!("SELECT a.id,a.name,b.path,a.comments,a.ocr_text,a.ai_objects,a.ai_tags,a.geo_name,a.geo_admin1,a.geo_cc,a.e_make,a.e_model,a.e_lens_model,a.taken_date {SEARCH_FROM} WHERE a.id IN (SELECT value FROM json_each(?1))")).map_err(|e|e.to_string())?;
+    let mut rows = stmt.query([&ids]).map_err(|e|e.to_string())?;
+    while let Some(row) = rows.next().map_err(|e|e.to_string())? {
+        let id = row.get::<_,i64>(0).map_err(|e|e.to_string())?;
+        for (column,(source,field)) in fields.iter().enumerate() {
+            if let Some(value) = row.get::<_,Option<String>>(column+1).map_err(|e|e.to_string())? { add(id,*source,*field,value); }
+        }
+        if let Some(taken) = row.get::<_,Option<i64>>(13).map_err(|e|e.to_string())? {
+            if let Some(date) = chrono::DateTime::from_timestamp(taken,0) { add(id,"date","Capture date",date.format("%Y-%m-%d").to_string()); }
+        }
+    }
+    for (sql,source,field) in [
+        ("SELECT DISTINCT ft.file_id,t.name FROM afile_tags ft JOIN atags t ON t.id=ft.tag_id WHERE ft.file_id IN (SELECT value FROM json_each(?1)) ORDER BY ft.file_id,t.name","tag","Tag"),
+        ("SELECT DISTINCT f.file_id,p.name FROM faces f JOIN persons p ON p.id=f.person_id WHERE f.file_id IN (SELECT value FROM json_each(?1)) AND p.name IS NOT NULL ORDER BY f.file_id,p.name","person","Person")
+    ] {
+        let mut stmt = conn.prepare(sql).map_err(|e|e.to_string())?;
+        let mut rows = stmt.query([&ids]).map_err(|e|e.to_string())?;
+        while let Some(row) = rows.next().map_err(|e|e.to_string())? { add(row.get::<_,i64>(0).map_err(|e|e.to_string())?,source,field,row.get::<_,String>(1).map_err(|e|e.to_string())?); }
+    }
+    Ok(reasons)
+}
+
+pub fn requires_camera_match(reasons: &[MatchReason]) -> bool {
+    reasons.iter().filter(|r| r.source == "camera").flat_map(|r| &r.terms)
+        .any(|term| !reasons.iter().any(|r| r.source != "camera" && r.terms.contains(term)))
+}
+
+/// Category counts, the GUI and CLI share library visibility and ordering.
+pub fn category_index(conn: &Connection, options: &SearchOptions) -> Result<Vec<crate::t_sqlite::SearchIndexRow>, String> {
+    let ids = plain_text_ids(conn, options)?;
+    Ok(crate::t_sqlite::AFile::get_search_index_on(conn, &ids)?.into_iter().filter(|row| row.6).collect())
+}
+
+pub fn category_results(conn: &Connection, options: &SearchOptions) -> Result<serde_json::Value, String> {
+    let index = category_index(conn, options)?;
+    let results = index.iter().skip(options.offset).take(options.limit)
+        .map(|row| hydrate_search_result(conn, row.0, None)).collect::<Result<Vec<_>,_>>()?;
+    Ok(json!({"total_matches":index.len(),"limit":options.limit,"offset":options.offset,"skipped_embeddings":0,"results":results,
+        "interpretation":{"query":options.query,"filters":options.filters}}))
 }
 
 /// AI-generated labels are suggestions, even when their stored text matches exactly.
@@ -181,7 +250,7 @@ pub fn plain_visual_matches(conn: &Connection, options: &SearchOptions, encode: 
     plain_matches_impl(conn, options, encode, false, Some(cache), excluded, cancelled)
 }
 
-pub fn plain_visual_plan(conn: &Connection, options: &SearchOptions) -> Result<(SearchOptions, Option<String>), String> {
+pub fn plain_visual_plan(_conn: &Connection, options: &SearchOptions) -> Result<(SearchOptions, Option<String>), String> {
     let mut semantic = options.clone();
     semantic.query.clear();
     let mut description = Vec::new();
@@ -189,11 +258,7 @@ pub fn plain_visual_plan(conn: &Connection, options: &SearchOptions) -> Result<(
         if is_calendar_word(word) {
             semantic.filters.push(("period".into(), word.into()));
         } else {
-            // Exact name words are anchors; substring names such as "a" must
-            // never turn ordinary prose into an accidental person filter.
-            let named: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM persons WHERE lower(trim(name))=lower(?1))", [word], |r| r.get(0)).map_err(|e| e.to_string())?;
-            if named { semantic.filters.push(("person".into(), word.into())); }
-            else { description.push(word); }
+            description.push(word);
         }
     }
     if description.is_empty() {
@@ -406,12 +471,20 @@ fn cached_visual_matches(conn: &Connection, options: &SearchOptions, vector: &[f
 
 pub fn plain_search_results(conn: &Connection, options: &SearchOptions, models: &std::path::Path) -> Result<serde_json::Value, String> {
     let matches = plain_matches(conn, options, models)?;
+    let reasons = text_match_reasons(conn, options, &matches.text_ids)?;
     let text_count = matches.text_ids.len();
     let total = text_count + matches.visual.len();
     let results = matches.text_ids.into_iter().map(|id| (id, None))
         .chain(matches.visual.into_iter().map(|(id,score)| (id,Some(score))))
         .skip(options.offset).take(options.limit)
-        .map(|(id,score)| hydrate_search_result(conn,id,score))
+        .map(|(id,score)| {
+            let mut file = hydrate_search_result(conn,id,score)?;
+            if let Some(reasons) = reasons.get(&id) {
+                file["match_reasons"] = json!(reasons);
+                file["match_section"] = json!(if requires_camera_match(reasons) { "camera" } else { "text" });
+            }
+            Ok::<_,String>(file)
+        })
         .collect::<Result<Vec<_>,_>>()?;
     Ok(json!({"results":results,"total_matches":total,"text_matches":text_count,
         "limit":options.limit,"offset":options.offset,"semantic_error":matches.semantic_error}))
@@ -536,6 +609,19 @@ mod plain_tests {
     }
 
     #[test]
+    fn ordinary_name_words_never_become_implicit_people_filters() {
+        let conn = Connection::open_in_memory().unwrap();
+        let options = SearchOptions::parse(&["beach sunset".into()]).unwrap();
+        let (plan, description) = plain_visual_plan(&conn, &options).unwrap();
+        assert!(plan.filters.is_empty());
+        assert_eq!(description.as_deref(), Some("beach sunset"));
+        let explicit = SearchOptions::parse(&["beach sunset".into(), "--person".into(), "Beach".into()]).unwrap();
+        let (plan, description) = plain_visual_plan(&conn, &explicit).unwrap();
+        assert_eq!(plan.filters, vec![("person".into(), "Beach".into())]);
+        assert_eq!(description.as_deref(), Some("beach sunset"));
+    }
+
+    #[test]
     fn restaurant_headwear_alias_keeps_unrelated_queries_literal() {
         assert_eq!(visual_description(&["burger","king"],true),"a person wearing a burger king crown");
         assert_eq!(visual_description(&["burger","king","hat"],false),"a person wearing a burger king crown");
@@ -595,11 +681,11 @@ mod plain_tests {
                 rusqlite::params![id,folder,name,date_bound(year,false).unwrap(),blob]).unwrap();
         }
         let encode = |_: &str| { let mut v=vec![0.0;512]; v[0]=1.0; Ok(v) };
-        let options = SearchOptions::parse(&["2011 James wearing crown".into()]).unwrap();
+        let options = SearchOptions::parse(&["2011 wearing crown".into(), "--person".into(), "James".into()]).unwrap();
         let matches = plain_matches_with_encoder(&conn,&options,|prompt| { assert_eq!(prompt,"wearing crown"); encode(prompt) }).unwrap();
         assert!(matches.text_ids.is_empty());
         assert_eq!(matches.visual.iter().map(|(id,_)| *id).collect::<Vec<_>>(),vec![2,1]);
-        let options = SearchOptions::parse(&["2011 James crown".into()]).unwrap();
+        let options = SearchOptions::parse(&["2011 crown".into(), "--person".into(), "James".into()]).unwrap();
         let matches = plain_matches_with_encoder(&conn,&options,encode).unwrap();
         assert_eq!(matches.text_ids,vec![1]);
         assert_eq!(matches.visual.iter().map(|(id,_)| *id).collect::<Vec<_>>(),vec![2]);
@@ -646,7 +732,7 @@ impl SearchOptions {
             if argument == "--show-only-write" { options.show_only_write = true; continue; }
             if !argument.starts_with("--") { positional.push(argument.clone()); continue; }
             let (flag, inline) = argument.split_once('=').map_or((argument.as_str(), None), |(a,b)| (a,Some(b)));
-            if !matches!(flag, "--db"|"--clip"|"--min-score"|"--limit"|"--offset"|"--scene"|"--place"|"--object"|"--person"|"--people"|"--tag"|"--ocr"|"--folder"|"--location"|"--after"|"--before"|"--camera"|"--make"|"--model"|"--lens"|"--view-out") {
+            if !matches!(flag, "--match"|"--db"|"--clip"|"--min-score"|"--limit"|"--offset"|"--scene"|"--place"|"--object"|"--person"|"--people"|"--tag"|"--ocr"|"--folder"|"--location"|"--after"|"--before"|"--camera"|"--make"|"--model"|"--lens"|"--view-out") {
                 return Err(format!("Unknown search option: {flag}"));
             }
             let value = match inline { Some(value) => value, None => args.next().filter(|value| !value.starts_with("--")).ok_or_else(|| format!("Missing value for {flag}"))? };
@@ -670,6 +756,9 @@ impl SearchOptions {
         if !options.min_score.is_finite() || !(-1.0..=1.0).contains(&options.min_score) { return Err("--min-score must be finite and between -1 and 1".into()); }
         if options.offset > i64::MAX as usize { return Err("--offset is too large".into()); }
         options.query = positional.join(" ").trim().into();
+        if options.clip.is_some() && options.filters.iter().any(|(kind,_)| kind == "match") {
+            return Err("--clip and --match are separate search modes".into());
+        }
         if options.people_list {
             if options.stats || !options.filters.is_empty() || options.clip.is_some() {
                 return Err("People listing accepts QUERY, --db, --limit and --offset; photo filters and --stats are separate modes".into());
@@ -680,6 +769,9 @@ impl SearchOptions {
         // Validate dates even when the caller requests stats.
         for (kind, value) in &options.filters {
             if kind == "after" || kind == "before" { date_bound(value, kind == "before")?; }
+            if kind == "match" && !matches!(value.as_str(), "person" | "tag" | "scene" | "object" | "ocr") {
+                return Err(format!("Unknown match source: {value}"));
+            }
         }
         Ok(options)
     }
@@ -715,6 +807,21 @@ pub fn like_pattern(value: &str) -> String {
 }
 
 pub fn search_where(options: &SearchOptions) -> Result<(String, Vec<rusqlite::types::Value>), String> {
+    if options.filters.iter().any(|(kind, _)| kind == "match") {
+        let mut scoped = options.clone();
+        scoped.filters.retain(|(kind, _)| kind != "match");
+        for (_, source) in options.filters.iter().filter(|(kind,_)| kind == "match") {
+            if !matches!(source.as_str(), "person" | "tag" | "scene" | "object" | "ocr") {
+                return Err(format!("Unknown match source: {source}"));
+            }
+            for word in options.query.split_whitespace() {
+                scoped.filters.push((source.clone(), word.into()));
+            }
+        }
+        if options.query.trim().is_empty() { return Ok(("WHERE 0".into(), vec![])); }
+        scoped.query.clear();
+        return search_where_with_ai_labels(&scoped, true);
+    }
     search_where_with_ai_labels(options, true)
 }
 
@@ -742,7 +849,13 @@ fn search_where_with_ai_labels(options: &SearchOptions, include_ai_labels: bool)
         values.extend((0..choices.len()).map(|_| Value::Text(like_pattern(word))));
         clauses.push(format!("({})", choices.join(" OR ")));
     }
-    for (kind, value) in &options.filters {
+    let filters = options.filters.iter().flat_map(|(kind, value)| {
+        let values = if matches!(kind.as_str(), "scene" | "object" | "tag" | "ocr") {
+            value.split_whitespace().map(str::to_owned).collect::<Vec<_>>()
+        } else { vec![value.clone()] };
+        values.into_iter().map(move |value| (kind.clone(), value))
+    }).collect::<Vec<_>>();
+    for (kind, value) in &filters {
         let pattern = like_pattern(value);
         match kind.as_str() {
             "period" => {
@@ -766,8 +879,9 @@ fn search_where_with_ai_labels(options: &SearchOptions, include_ai_labels: bool)
                 values.extend(columns.iter().map(|_| Value::Text(pattern.clone())));
             }
             "scene" => {
-                clauses.push(format!("({} OR {})", like("a.ai_tags"), like("a.ai_tags")));
-                values.push(Value::Text(like_pattern(&format!("scene: {value}"))));
+                let labels = "CASE WHEN instr(lower(COALESCE(a.ai_tags,'')),'scene:')>0 THEN substr(a.ai_tags,instr(lower(a.ai_tags),'scene:')+6) ELSE COALESCE(a.ai_tags,'') END";
+                let labels = format!("CASE WHEN instr(lower({labels}),'place:')>0 THEN substr({labels},1,instr(lower({labels}),'place:')-1) ELSE {labels} END");
+                clauses.push(like(&labels));
                 values.push(Value::Text(pattern));
             }
             "place" | "location" => {
@@ -961,6 +1075,7 @@ pub fn search_results(conn: &Connection, options: &SearchOptions, query_vector: 
         (total as usize, rows)
     };
     let results = page.into_iter().map(|(id,score)| hydrate_search_result(conn,id,score)).collect::<Result<Vec<_>,_>>()?;
-    Ok(json!({"total_matches":total,"limit":options.limit,"offset":options.offset,"skipped_embeddings":skipped_embeddings,"results":results}))
+    Ok(json!({"total_matches":total,"limit":options.limit,"offset":options.offset,"skipped_embeddings":skipped_embeddings,"results":results,
+        "interpretation":{"query":options.query,"filters":options.filters}}))
 }
 

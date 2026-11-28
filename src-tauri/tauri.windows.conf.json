@@ -2,6 +2,20 @@
   "app": {
     "windows": [
       {
+        "label": "startup",
+        "title": "LapCasa — starting",
+        "url": "startup.html",
+        "width": 360,
+        "height": 180,
+        "center": true,
+        "resizable": false,
+        "maximizable": false,
+        "minimizable": false,
+        "decorations": false,
+        "visible": true,
+        "dragDropEnabled": false
+      },
+      {
         "label": "main",
         "title": "LapCasa",
         "visible": false,
@@ -15,8 +29,19 @@
     ]
   },
   "bundle": {
-    "resources": {
-      "resources/ffmpeg/*": "ffmpeg"
+    "targets": ["msi"],
+    "publisher": "LapCasa contributors",
+    "resources": {},
+    "windows": {
+      "webviewInstallMode": { "type": "skip" },
+      "wix": {
+        "fragmentPaths": ["wix/webview2.wxs"],
+        "componentGroupRefs": ["LapCasaWebView2Prerequisite"],
+        "version": "0.5.3",
+        "upgradeCode": "D56B4FDB-8123-5A06-BB58-10FF8999675F",
+        "language": "en-US",
+        "enableElevatedUpdateTask": false
+      }
     }
   }
 }

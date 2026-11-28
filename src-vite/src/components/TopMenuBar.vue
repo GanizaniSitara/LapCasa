@@ -173,6 +173,19 @@ const viewMenuItems = computed(() => [
     }
   },
   {
+    label: 'Folder display',
+    children: [
+      {
+        label: config.settings.folderDisplay !== 'tree' ? '✓ Compact list' : 'Compact list',
+        action: () => { config.settings.folderDisplay = 'compact'; }
+      },
+      {
+        label: config.settings.folderDisplay === 'tree' ? '✓ Folder tree' : 'Folder tree',
+        action: () => { config.settings.folderDisplay = 'tree'; }
+      }
+    ]
+  },
+  {
     label: '-',
     action: null
   },

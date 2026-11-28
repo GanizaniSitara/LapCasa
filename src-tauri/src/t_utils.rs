@@ -690,6 +690,11 @@ mod win32_imports {
             lpCompletionRoutine: *mut core::ffi::c_void,
         ) -> i32;
 
+        pub fn CreateEventW(attrs: *mut core::ffi::c_void, manual: i32, initial: i32, name: *const u16) -> HANDLE;
+        pub fn SetEvent(event: HANDLE) -> i32;
+        pub fn ResetEvent(event: HANDLE) -> i32;
+        pub fn WaitForMultipleObjects(count: u32, handles: *const HANDLE, all: i32, timeout: u32) -> u32;
+        pub fn GetOverlappedResult(file: HANDLE, op: *mut core::ffi::c_void, count: *mut u32, wait: i32) -> i32;
         pub fn CancelIoEx(
             hFile: HANDLE,
             lpOverlapped: *mut core::ffi::c_void,
@@ -886,7 +891,21 @@ pub fn create_new_folder(folder_path: &str) -> Option<String> {
 
 /// Renames a folder
 /// Returns the new folder path if successful
+fn valid_rename_name(name: &str) -> bool {
+    !name.trim().is_empty() && !name.ends_with(['.', ' '])
+        && !name.chars().any(|c| c.is_control() || r#"/\:*?"<>|"#.contains(c))
+}
+
+#[test]
+fn rename_accepts_one_leaf_only() {
+    for name in ["", ".", "..", "../photo", r"C:\photo", "new/name", "a|b", "name."] {
+        assert!(!valid_rename_name(name), "{name:?}");
+    }
+    assert!(valid_rename_name("holiday 2026.jpg"));
+}
+
 pub fn rename_folder(folder_path: &str, new_folder_name: &str) -> Option<String> {
+    if !valid_rename_name(new_folder_name) { return None; }
     let path = Path::new(folder_path);
 
     // Check if the folder exists
@@ -926,31 +945,19 @@ pub fn rename_folder(folder_path: &str, new_folder_name: &str) -> Option<String>
 /// Checks if a path exists, and if so, returns a new unique path
 /// by appending a number like (1), (2), etc.
 fn get_unique_path(path: PathBuf) -> PathBuf {
-    if !path.exists() {
-        return path;
-    }
+    numbered_paths(&path).find(|candidate| !candidate.exists()).unwrap()
+}
 
-    let parent_dir = path.parent().unwrap_or_else(|| Path::new(""));
-    let stem_os = path.file_stem().unwrap_or_default();
-    let stem = stem_os.to_string_lossy();
-    let ext_os = path.extension().unwrap_or_default();
-    let ext = ext_os.to_string_lossy();
-
-    let mut i = 1;
-    loop {
-        let new_name = if ext.is_empty() {
-            format!("{}({})", stem, i)
+fn numbered_paths(path: &Path) -> impl Iterator<Item = PathBuf> + '_ {
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let ext = path.extension().unwrap_or_default().to_string_lossy();
+    std::iter::once(path.to_owned()).chain((1_u64..).map(move |i| {
+        if ext.is_empty() {
+            path.with_file_name(format!("{stem}({i})"))
         } else {
-            format!("{}({}).{}", stem, i, ext)
-        };
-
-        let new_path = parent_dir.join(&new_name);
-
-        if !new_path.exists() {
-            return new_path;
+            path.with_file_name(format!("{stem}({i}).{ext}"))
         }
-        i += 1;
-    }
+    }))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1316,20 +1323,11 @@ pub fn copy_file_to_path_with_policy(
 /// If the target already exists, append a numeric suffix like `(1)`.
 pub fn import_file(source_path: &str, dest_folder: &str) -> Option<String> {
     let source = Path::new(source_path);
-    let mut destination = PathBuf::from(dest_folder);
-    destination.push(source.file_name()?);
-    let destination = get_unique_path(destination);
-
-    match fs::copy(source, &destination) {
-        Ok(_) => {
-            println!("File imported successfully: {}", destination.display());
-            destination.to_str().map(|s| s.to_string())
-        }
-        Err(e) => {
-            eprintln!("Failed to import file: {}", e);
-            None
-        }
-    }
+    let destination = Path::new(dest_folder).join(source.file_name()?);
+    let temp = tempfile::NamedTempFile::new_in(dest_folder).ok()?;
+    fs::copy(source, temp.path()).ok()?;
+    let published = publish_download(temp, destination).ok()?;
+    published.to_str().map(str::to_owned)
 }
 
 // Compare in fixed-size chunks; unreadable files must never be treated as duplicates.
@@ -1642,7 +1640,7 @@ pub fn image_mime_to_ext(content_type: &str) -> Option<&'static str> {
 }
 
 /// Validate that `bytes` starts with the expected magic bytes for `ext`.
-fn validate_image_bytes(ext: &str, bytes: &[u8]) -> bool {
+pub(crate) fn validate_image_bytes(ext: &str, bytes: &[u8]) -> bool {
     match ext {
         "jpg" => bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF,
         "png" => bytes.len() >= 8 && &bytes[..8] == b"\x89PNG\r\n\x1a\n",
@@ -1666,34 +1664,53 @@ pub fn save_bytes_with_name(bytes: &[u8], name: &str, dest_folder: &str) -> Opti
         .file_name()
         .and_then(|item| item.to_str())
         .filter(|item| !item.trim().is_empty())?;
-    let mut destination = PathBuf::from(dest_folder);
-    destination.push(filename);
-    let destination = get_unique_path(destination);
-
-    let mut file = fs::File::create(&destination)
-        .map_err(|e| eprintln!("Failed to create file: {}", e))
-        .ok()?;
-    std::io::Write::write_all(&mut file, bytes)
-        .map_err(|e| eprintln!("Failed to write file: {}", e))
-        .ok()?;
-    println!("File saved with name: {}", destination.display());
-    destination.to_str().map(|s| s.to_string())
+    let destination = Path::new(dest_folder).join(filename);
+    for path in numbered_paths(&destination) {
+        let mut file = match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                eprintln!("Failed to create {}: {error}", path.display());
+                return None;
+            }
+        };
+        if let Err(error) = std::io::Write::write_all(&mut file, bytes) {
+            drop(file);
+            let _ = fs::remove_file(&path);
+            eprintln!("Failed to write {}: {error}", path.display());
+            return None;
+        }
+        return path.to_str().map(str::to_owned);
+    }
+    None
 }
 
-/// Save downloaded bytes to a folder preserving the original file name when possible.
-/// MIME and magic-byte validation are performed before writing.
-pub fn save_downloaded_bytes_with_name(
-    bytes: &[u8],
-    content_type: &str,
-    name: &str,
-    dest_folder: &str,
-) -> Option<String> {
-    let ext = image_mime_to_ext(content_type)?;
-    if !validate_image_bytes(ext, bytes) {
-        eprintln!("Downloaded bytes do not match expected format for .{}", ext);
-        return None;
-    }
+#[test]
+fn concurrent_named_saves_preserve_every_payload_and_existing_photo() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("photo.jpg"), b"original").unwrap();
+    let start = std::sync::Barrier::new(8);
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..8_u8).map(|id| {
+            let start = &start;
+            let dir = root.path().to_str().unwrap();
+            scope.spawn(move || {
+                start.wait();
+                let path = save_bytes_with_name(&[id], "photo.jpg", dir).unwrap();
+                assert_eq!(fs::read(path).unwrap(), [id]);
+            })
+        }).collect();
+        for worker in workers { worker.join().unwrap(); }
+    });
+    assert_eq!(fs::read(root.path().join("photo.jpg")).unwrap(), b"original");
+    let mut payloads: Vec<_> = (1..=8).map(|i| {
+        fs::read(root.path().join(format!("photo({i}).jpg"))).unwrap()
+    }).collect();
+    payloads.sort();
+    assert_eq!(payloads, (0..8_u8).map(|i| vec![i]).collect::<Vec<_>>());
+}
 
+pub(crate) fn download_filename(name: &str, ext: &str) -> Option<String> {
     let filename = Path::new(name)
         .file_name()
         .and_then(|item| item.to_str())
@@ -1714,6 +1731,35 @@ pub fn save_downloaded_bytes_with_name(
         _ => format!("{}.{}", filename, ext),
     };
 
+    Some(filename)
+}
+
+pub(crate) fn publish_download(mut temp: tempfile::NamedTempFile, destination: PathBuf) -> Result<PathBuf, String> {
+    loop {
+        let path = get_unique_path(destination.clone());
+        match temp.persist_noclobber(&path) {
+            Ok(_) => return Ok(path),
+            Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => temp = error.file,
+            Err(error) => return Err(format!("Cannot publish downloaded file: {}", error.error)),
+        }
+    }
+}
+
+/// Save downloaded bytes to a folder preserving the original file name when possible.
+/// MIME and magic-byte validation are performed before writing.
+pub fn save_downloaded_bytes_with_name(
+    bytes: &[u8],
+    content_type: &str,
+    name: &str,
+    dest_folder: &str,
+) -> Option<String> {
+    let ext = image_mime_to_ext(content_type)?;
+    if !validate_image_bytes(ext, bytes) {
+        eprintln!("Downloaded bytes do not match expected format for .{}", ext);
+        return None;
+    }
+
+    let filename = download_filename(name, ext)?;
     let mut destination = PathBuf::from(dest_folder);
     destination.push(filename);
     let destination = get_unique_path(destination);
@@ -1756,6 +1802,7 @@ pub fn save_bytes_to_folder(bytes: &[u8], content_type: &str, dest_folder: &str)
 
 /// rename a file
 pub fn rename_file(file_path: &str, new_file_name: &str) -> Option<String> {
+    if !valid_rename_name(new_file_name) { return None; }
     let path = Path::new(file_path);
 
     // Check if the file exists
@@ -2183,11 +2230,29 @@ fn trigger_watch_sync() {
 }
 
 #[cfg(windows)]
-static ACTIVE_ALBUM_WATCHERS: Lazy<Mutex<HashMap<i64, win32_imports::HANDLE>>> =
+use std::os::windows::io::OwnedHandle;
+
+#[cfg(windows)]
+fn watch_event() -> Option<OwnedHandle> {
+    use std::os::windows::io::FromRawHandle;
+    unsafe {
+        let event = win32_imports::CreateEventW(std::ptr::null_mut(), 1, 0, std::ptr::null());
+        (event != 0).then(|| OwnedHandle::from_raw_handle(event as _))
+    }
+}
+
+#[cfg(windows)]
+fn signal_watcher(event: std::sync::Arc<OwnedHandle>) {
+    use std::os::windows::io::AsRawHandle;
+    unsafe { win32_imports::SetEvent(event.as_raw_handle() as _); }
+}
+
+#[cfg(windows)]
+static ACTIVE_ALBUM_WATCHERS: Lazy<Mutex<HashMap<i64, std::sync::Arc<OwnedHandle>>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 
 #[cfg(windows)]
-fn open_directory_for_watching(dir_path: &Path) -> Option<win32_imports::HANDLE> {
+fn open_directory_for_watching(dir_path: &Path, overlapped: bool) -> Option<win32_imports::HANDLE> {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use win32_imports::*;
@@ -2204,7 +2269,7 @@ fn open_directory_for_watching(dir_path: &Path) -> Option<win32_imports::HANDLE>
             FILE_SHARE_READ_WRITE_DELETE,
             core::ptr::null_mut(),
             OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS,
+            FILE_FLAG_BACKUP_SEMANTICS | if overlapped { 0x40000000 } else { 0 },
             core::ptr::null_mut(),
         )
     };
@@ -2220,10 +2285,15 @@ fn open_directory_for_watching(dir_path: &Path) -> Option<win32_imports::HANDLE>
 fn run_album_watcher(
     album_id: i64,
     album_path: String,
-    dir_handle: win32_imports::HANDLE,
+    directory: OwnedHandle,
+    stop: std::sync::Arc<OwnedHandle>,
     generation: u64,
 ) {
+    use std::os::windows::io::AsRawHandle;
     use win32_imports::*;
+    let dir_handle = directory.as_raw_handle() as HANDLE;
+    let Some(ready) = watch_event() else { return };
+    let events = [stop.as_raw_handle() as HANDLE, ready.as_raw_handle() as HANDLE];
 
     let notify_filter = FILE_NOTIFY_CHANGE_FILE_NAME
         | FILE_NOTIFY_CHANGE_DIR_NAME
@@ -2236,21 +2306,31 @@ fn run_album_watcher(
 
     while sync_generation_valid(generation) {
         let mut bytes_returned = 0u32;
+        let mut op = windows::Win32::System::IO::OVERLAPPED::default();
+        op.hEvent = windows::Win32::Foundation::HANDLE(ready.as_raw_handle());
+        let op_ptr = std::ptr::from_mut(&mut op).cast();
         let success = unsafe {
+            ResetEvent(events[1]);
             ReadDirectoryChangesW(
                 dir_handle,
                 buf.0.as_mut_ptr() as *mut core::ffi::c_void,
                 buf.0.len() as u32,
                 1, // bWatchSubtree = TRUE
                 notify_filter,
-                &mut bytes_returned,
                 core::ptr::null_mut(),
+                op_ptr,
                 core::ptr::null_mut(),
             )
         };
-
-        if success == 0 {
-            break;
+        if success == 0 && std::io::Error::last_os_error().raw_os_error() != Some(997) { break; }
+        unsafe {
+            if WaitForMultipleObjects(2, events.as_ptr(), 0, u32::MAX) != 1 {
+                CancelIoEx(dir_handle, op_ptr);
+                // Drain completion before dropping the buffer, OVERLAPPED, or directory.
+                GetOverlappedResult(dir_handle, op_ptr, &mut bytes_returned, 1);
+                break;
+            }
+            if GetOverlappedResult(dir_handle, op_ptr, &mut bytes_returned, 1) == 0 { break; }
         }
 
         if !sync_generation_valid(generation) {
@@ -2321,6 +2401,31 @@ fn run_album_watcher(
     }
 }
 
+#[cfg(all(windows, test))]
+#[test]
+fn idle_directory_watcher_stops_without_another_filesystem_change() {
+    use std::os::windows::io::FromRawHandle;
+    for delay in [0, 30] {
+        let temp = tempfile::tempdir().unwrap();
+        let handle = open_directory_for_watching(temp.path(), true).unwrap();
+        let directory = unsafe { OwnedHandle::from_raw_handle(handle as _) };
+        let stop = std::sync::Arc::new(watch_event().unwrap());
+        let thread_stop = stop.clone();
+        let path = temp.path().to_string_lossy().into_owned();
+        let generation = FOLDER_SYNC_GENERATION.load(std::sync::atomic::Ordering::SeqCst);
+        let (done, complete) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            run_album_watcher(1, path, directory, thread_stop, generation);
+            done.send(()).unwrap();
+        });
+        std::thread::sleep(Duration::from_millis(delay));
+        signal_watcher(stop);
+        complete.recv_timeout(Duration::from_secs(3)).unwrap();
+        worker.join().unwrap();
+        temp.close().unwrap();
+    }
+}
+
 #[cfg(windows)]
 fn refresh_album_watchers(generation: u64) {
     if !sync_generation_valid(generation) {
@@ -2332,15 +2437,13 @@ fn refresh_album_watchers(generation: u64) {
     };
 
     let mut current_watchers = ACTIVE_ALBUM_WATCHERS.lock().unwrap();
+    if !sync_generation_valid(generation) { return; }
     let current_ids: HashSet<i64> = current_watchers.keys().copied().collect();
     let target_ids: HashSet<i64> = albums.iter().filter_map(|a| a.id).collect();
 
     for removed_id in current_ids.difference(&target_ids) {
         if let Some(handle) = current_watchers.remove(removed_id) {
-            unsafe {
-                win32_imports::CancelIoEx(handle, core::ptr::null_mut());
-                win32_imports::CloseHandle(handle);
-            }
+            signal_watcher(handle);
         }
     }
 
@@ -2353,15 +2456,22 @@ fn refresh_album_watchers(generation: u64) {
             continue;
         }
         let dir_path = Path::new(&album.path);
-        let Some(handle) = open_directory_for_watching(dir_path) else {
+        let Some(stop) = watch_event().map(std::sync::Arc::new) else { continue };
+        let Some(handle) = open_directory_for_watching(dir_path, true) else {
             continue;
         };
 
-        current_watchers.insert(album_id, handle);
+        use std::os::windows::io::FromRawHandle;
+        let directory = unsafe { OwnedHandle::from_raw_handle(handle as _) };
+        current_watchers.insert(album_id, stop.clone());
 
         let album_path = album.path.clone();
         std::thread::spawn(move || {
-            run_album_watcher(album_id, album_path, handle, generation);
+            run_album_watcher(album_id, album_path, directory, stop.clone(), generation);
+            let mut active = ACTIVE_ALBUM_WATCHERS.lock().unwrap();
+            if active.get(&album_id).is_some_and(|current| std::sync::Arc::ptr_eq(current, &stop)) {
+                active.remove(&album_id);
+            }
         });
     }
 }
@@ -2373,10 +2483,7 @@ fn refresh_album_watchers(_generation: u64) {}
 pub fn stop_album_watcher(album_id: i64) {
     let mut watchers = ACTIVE_ALBUM_WATCHERS.lock().unwrap();
     if let Some(handle) = watchers.remove(&album_id) {
-        unsafe {
-            win32_imports::CancelIoEx(handle, core::ptr::null_mut());
-            win32_imports::CloseHandle(handle);
-        }
+        signal_watcher(handle);
     }
 }
 
@@ -2411,6 +2518,12 @@ fn run_post_folder_sync_tasks(app_handle: &tauri::AppHandle, tasks: Vec<SyncedFi
     }
 }
 
+static FOLDER_SYNC_PASS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub(crate) fn wait_for_folder_sync() {
+    drop(FOLDER_SYNC_PASS.lock().unwrap_or_else(|e| e.into_inner()));
+}
+
 async fn run_folder_mtime_sync_pass(app_handle: &tauri::AppHandle, generation: u64) {
     let (dirty_folders, dirty_albums) = {
         let mut state = WATCH_DIRTY_STATE.lock().unwrap();
@@ -2424,6 +2537,8 @@ async fn run_folder_mtime_sync_pass(app_handle: &tauri::AppHandle, generation: u
 
     let app_handle_clone = app_handle.clone();
     let sync_res = tauri::async_runtime::spawn_blocking(move || {
+        let _pass = FOLDER_SYNC_PASS.lock().unwrap_or_else(|e| e.into_inner());
+        if !sync_generation_valid(generation) || crate::t_storage::is_db_migration_in_progress() { return None; }
         let res = sync_dirty_folders_by_mtime(generation, &dirty_folders, &dirty_albums);
         match res {
             Ok((result, tasks)) => {
@@ -2472,22 +2587,18 @@ async fn run_folder_mtime_sync_pass(app_handle: &tauri::AppHandle, generation: u
     }
 }
 
-pub fn start_folder_mtime_sync(app_handle: tauri::AppHandle) {
-    let generation = FOLDER_SYNC_GENERATION
-        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-        .wrapping_add(1);
-
+fn advance_folder_sync_generation() -> u64 {
     #[cfg(windows)]
-    {
-        let mut watchers = ACTIVE_ALBUM_WATCHERS.lock().unwrap();
-        for (_, handle) in watchers.drain() {
-            unsafe {
-                win32_imports::CancelIoEx(handle, core::ptr::null_mut());
-                win32_imports::CloseHandle(handle);
-            }
-        }
-    }
+    let mut watchers = ACTIVE_ALBUM_WATCHERS.lock().unwrap();
+    let generation = FOLDER_SYNC_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst).wrapping_add(1);
+    #[cfg(windows)]
+    for (_, stop) in watchers.drain() { signal_watcher(stop); }
     WATCH_WAKE_NOTIFY.notify_waiters();
+    generation
+}
+
+pub fn start_folder_mtime_sync(app_handle: tauri::AppHandle) {
+    let generation = advance_folder_sync_generation();
 
     tauri::async_runtime::spawn(async move {
         // Run initial full sync pass
@@ -2548,33 +2659,11 @@ pub fn start_folder_mtime_sync(app_handle: tauri::AppHandle) {
                 run_folder_mtime_sync_pass(&app_handle, generation).await;
             }
         }
-
-        #[cfg(windows)]
-        {
-            let mut watchers = ACTIVE_ALBUM_WATCHERS.lock().unwrap();
-            for (_, handle) in watchers.drain() {
-                unsafe {
-                    win32_imports::CancelIoEx(handle, core::ptr::null_mut());
-                    win32_imports::CloseHandle(handle);
-                }
-            }
-        }
     });
 }
 
 pub fn stop_folder_mtime_sync() {
-    FOLDER_SYNC_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    #[cfg(windows)]
-    {
-        let mut watchers = ACTIVE_ALBUM_WATCHERS.lock().unwrap();
-        for (_, handle) in watchers.drain() {
-            unsafe {
-                win32_imports::CancelIoEx(handle, core::ptr::null_mut());
-                win32_imports::CloseHandle(handle);
-            }
-        }
-    }
-    WATCH_WAKE_NOTIFY.notify_waiters();
+    advance_folder_sync_generation();
 }
 
 /// Check every known folder in the current library using directory mtime.
@@ -4458,7 +4547,7 @@ async fn process_thumbnail_task(
 
 pub async fn index_album_worker(
     app_handle: &tauri::AppHandle,
-    cancellation_token: Arc<Mutex<HashMap<i64, bool>>>,
+    cancelled: impl Fn() -> bool + Send + Sync,
     album_id: i64,
     thumbnail_size: u32,
     prefer_embedded_raw_thumbnail: bool,
@@ -4500,7 +4589,7 @@ pub async fn index_album_worker(
 
     // Never persist a partial pre-count when cancellation interrupts traversal.
     let counts = count_folder_files_cancellable(&album.path, album.file_types, &album.excluded_folders, &album.folder_rules, album.small_image_filter,
-        || cancellation_token.lock().map(|flags| flags.get(&album_id) == Some(&true)).unwrap_or(true));
+        &cancelled);
     let Some((_folders, image_count, _image_size, video_count, _video_size, scan_total, scan_total_size)) = counts else {
         app_handle.emit("index_finished", FinishedPayload {
             album_id,
@@ -4564,7 +4653,7 @@ pub async fn index_album_worker(
         .filter_entry(|entry| is_visible_or_root(entry) && !album.prunes_path(entry.path()))
     {
         // Check cancellation
-        if let Some(&true) = cancellation_token.lock().unwrap().get(&album_id) {
+        if cancelled() {
             println!("Indexing cancelled for album {}", album_id);
             is_cancelled = true;
             thumbnail_join_set.abort_all();
@@ -4625,10 +4714,8 @@ pub async fn index_album_worker(
                 if !album.allows_file_type(ftype) || skip_excluded_image(&album, &path_str, ftype)? { continue; }
 
                 // Cooperative yield before processing each scanned item
-                crate::scheduler::cooperative_yield_cancellable(|| {
-                    cancellation_token.lock().map(|flags| flags.get(&album_id) == Some(&true)).unwrap_or(true)
-                }).await;
-                if cancellation_token.lock().map(|flags| flags.get(&album_id) == Some(&true)).unwrap_or(true) {
+                crate::scheduler::cooperative_yield_cancellable(&cancelled).await;
+                if cancelled() {
                     println!("Indexing cancelled for album {}", album_id);
                     is_cancelled = true;
                     thumbnail_join_set.abort_all();
@@ -5116,7 +5203,7 @@ mod album_scan_filter_tests {
             let temp_dir = std::env::temp_dir().join(format!("lap-watch-test-{}", uuid::Uuid::new_v4()));
             fs::create_dir_all(&temp_dir).unwrap();
 
-            let handle = open_directory_for_watching(&temp_dir)
+            let handle = open_directory_for_watching(&temp_dir, false)
                 .expect("open_directory_for_watching must succeed on a valid directory");
 
             let temp_dir_clone = temp_dir.clone();

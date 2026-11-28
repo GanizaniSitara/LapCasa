@@ -4,7 +4,6 @@
     ref="contentRootRef"
     tabindex="-1"
     class="relative flex-1 flex flex-col select-none outline-none"
-    :class="{ 'opacity-50 pointer-events-none': uiStore.isInputActive('ManageLibraries') }"
     :style="{ '--lap-bottom-chrome': bottomChrome + 'px' }"
     @focus="activateContentPane"
     @mousedown.capture="activateContentPane"
@@ -408,6 +407,9 @@
                 :people-view="isPersonView || isPeopleAllQuery()"
                 :album-view="isAlbumThumbnailView"
                 :native-grid="nativeGridOn"
+                :native-row-index="folderViewportRowIndex"
+                :native-row-offset="activeFolderViewportPosition?.within || 0"
+                :resume-position="!!activeFolderViewportPosition"
                 :dedup-statuses="dedupStatuses"
                 :dragged-file-ids="draggedFileIds"
                 :grid-size="gridSize"
@@ -981,6 +983,8 @@
 
 <script setup lang="ts">
 import { cancelPlainSearch, plainSearchRevision, plainSearchSubmission, waitForPlainSearchCancellation } from '@/common/plainSearch';
+import { normalizeSearchFilters } from '@/common/searchFilters';
+import { attachSearchReasons, partitionTextMatches } from '@/common/searchMatchReasons';
 import { searchTimeline } from '@/common/searchTimeline';
 import { prepareSearchThumbnails, cancelSearchThumbnailPreparation } from '@/common/searchThumbnails';
 const emit = defineEmits(['edit-requested']);
@@ -1002,7 +1006,7 @@ import { getAlbum, getAllAlbums, recountAlbum, getQueryCountAndSum, getQueryTime
          updateFileInfo, importFile, importUrl, importFileBytes, getDragPayload, importClipboard, addFileToDb, checkFileExists, cancelIndexing as cancelIndexingApi, selectFolder, getFacesForFile, listenFaceIndexProgress,
          openFilesWithApp, getAppConfig, getIndexRecoveryInfo, clearIndexRecoveryInfo, setLastSelectedItemIndex,
          dedupDelete, getQueryFilePosition, getFolderSearchExcluded,
-         listCollections, createCollection, addFilesToCollection, removeFilesFromCollection, getFileCollections, getCollectionCountAndSum, getCollectionFiles, getCollectionGroupedQueryRows, getCollectionGroupFileIds, getCollectionQueryFileIds, fetchFolder, isDirectoryAccessible, isDirectoryEmpty, checkAlbumAccessibility, addTagToFile, restoreImageRecipe, nativeGridShow, nativeGridScrollTo, nativeGridScrollRatio, nativeGridRefresh, nativeGridMarks, emailFilesDraft, adjustFilesTakenDate, setFilesLocation, createPictureCollage, exportPicturesToFolder, createPosterTiles, getDateHistogram } from '@/common/api';
+         listCollections, createCollection, addFilesToCollection, removeFilesFromCollection, getFileCollections, getCollectionCountAndSum, getCollectionFiles, getCollectionGroupedQueryRows, getCollectionGroupFileIds, getCollectionQueryFileIds, fetchFolder, isDirectoryAccessible, isDirectoryEmpty, checkAlbumAccessibility, addTagToFile, restoreImageRecipe, nativeGridSelect, nativeGridShow, nativeGridScrollTo, nativeGridScrollRatio, nativeGridRefresh, nativeGridMarks, emailFilesDraft, adjustFilesTakenDate, setFilesLocation, createPictureCollage, exportPicturesToFolder, createPosterTiles, getDateHistogram } from '@/common/api';
 import { config, libConfig } from '@/common/config';
 import {
   gridSizeFromPosition,
@@ -1268,6 +1272,8 @@ const statusFolderSection = computed(() => isFoldersAllQuery() && config.main.si
 
 const selectedItemIndex = ref(-1);
 let pendingInitialSelectedIndex = -1;
+let startupFolderPosition = !uiStore.startupContentReady ? normalizeFolderPosition(libConfig.album.position) : null;
+let startupVisibleRange: { startIndex: number; endIndex: number } | null = null;
 let hasRestoredInitialSelection = false;
 
 // mutil select mode
@@ -1698,7 +1704,7 @@ async function restoreFocusedFileAfterListRefresh() {
 
 async function waitForGroupedGridLayout() {
   await nextTick();
-  await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+  if (uiStore.startupContentReady) await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
   gridViewRef.value?.refreshLayout();
   await nextTick();
 }
@@ -1722,6 +1728,7 @@ async function scrollToGroupedFile(fileIndex: number) {
 
 watch([fileList, contentReady], () => {
   if (!contentReady.value) return;
+  if (!isFoldersAllQuery()) uiStore.startupContentReady = true;
   if (pendingSelectionRestore) {
     void restoreSelectionAfterFileListRefresh();
   } else if (pendingFocusedFileId && fileList.value.length > 0) {
@@ -2139,7 +2146,7 @@ async function loadGroupedFileAtIndex(index: number, fileId = 0, personId = 0) {
   const requestId = currentContentRequestId;
   const result = await getCurrentGroupedQueryRows(row, 1);
   if (requestId !== currentContentRequestId || !result) return false;
-  if (groupedRows.value[row]?.isPlaceholder) applyGroupedRows(normalizeGroupedRowsResult(result).rows, row);
+  if (isPendingFileItem(groupedRows.value[row])) applyGroupedRows(normalizeGroupedRowsResult(result).rows, row);
   return ensureGroupedFileAtIndex(index);
 }
 
@@ -3419,8 +3426,7 @@ function clearDropOverlay() {
 }
 
 function isInternalReorderActive() {
-  return uiStore.isInputActive('ManageLibraries')
-    || uiStore.isInputActive('AlbumListDrag')
+  return uiStore.isInputActive('AlbumListDrag')
     || uiStore.isInputActive('CollectionTrayDrag');
 }
 
@@ -4209,6 +4215,7 @@ const isPeopleAllView = computed(() =>
   && (isNamedPersonName(libConfig.person.name) || config.leftStack.unnamedCollapsed === false)
   && !personFaces.reviewMode
   && !personFaces.ignoredMode
+  && !isFilmstripView.value
 );
 // The loaded list is the People view (sections are known, rows are lazy).
 const isPeopleAllLoaded = () => groupedModeActive.value && isPeopleAllQuery();
@@ -4218,6 +4225,91 @@ const pinnedPeopleScrollTop = ref(0);
 // The section at the top of the native grid, as it reports while scrolling (the page's own
 // grid sits hidden underneath and does not scroll then).
 const nativeTopSection = ref<any>(null);
+const folderViewportPosition = ref<any>(null);
+const activeFolderViewportPosition = computed(() => config.main.sidebarIndex === SIDEBAR.ALBUM
+  && libConfig.activePane === 'main' ? folderViewportPosition.value : null);
+const folderViewportRowIndex = computed(() => {
+  const position = activeFolderViewportPosition.value;
+  const group = position && groupedTimelineGroups.value.find((g: any) => String(g.groupId) === position.folderPath);
+  return group ? Number(group.rowIndex) + (position.itemIndex === null ? 0 : 1 + position.itemIndex) : nativeTopSection.value?.rowIndex;
+});
+
+function normalizeFolderPosition(value: any) {
+  if (!value || typeof value.folderPath !== 'string' || !value.folderPath || Number(value.folderPath)) return null;
+  return {
+    folderPath: value.folderPath,
+    fileId: Number(value.fileId) > 0 ? Number(value.fileId) : null,
+    selectedFileId: Number(value.selectedFileId) > 0 ? Number(value.selectedFileId) : null,
+    itemIndex: value.itemIndex === null || value.itemIndex === undefined ? null : Math.max(0, Math.floor(Number(value.itemIndex) || 0)),
+    within: Math.max(0, Math.min(1, Number(value.within) || 0)),
+  };
+}
+
+function resolveFolderPosition(value: any, ids: number[]) {
+  const position = normalizeFolderPosition(value);
+  if (!position) return null;
+  if (!ids.length) return { ...position, fileId: null, itemIndex: null, within: 0 };
+  if (position.itemIndex === null && !position.fileId) return position;
+  const found = position.fileId ? ids.indexOf(position.fileId) : -1;
+  const itemIndex = found >= 0 ? found : Math.min(position.itemIndex ?? 0, ids.length - 1);
+  return { ...position, itemIndex, fileId: ids[itemIndex] };
+}
+
+let pendingFolderPosition: any = null;
+let folderPositionTimer: ReturnType<typeof setTimeout> | null = null;
+let folderPositionFlush: Promise<void> | null = null;
+function rememberFolderPosition(value: any) {
+  if (!uiStore.startupContentReady || config.main.sidebarIndex !== SIDEBAR.ALBUM
+    || libConfig.activePane !== 'main' || !isFoldersAllQuery()) return;
+  const position = normalizeFolderPosition(value);
+  const group = position && groupedTimelineGroups.value.find((g: any) => String(g.groupId) === position.folderPath);
+  if (!group) return;
+  const selectedRow = getGroupedRowIndexForFileIndex(selectedItemIndex.value);
+  position.selectedFileId = selectedRow > Number(group.rowIndex) && selectedRow <= Number(group.rowIndex) + Number(group.count)
+    ? Number(fileList.value[selectedItemIndex.value]?.id || 0) || null : null;
+  pendingFolderPosition = { position, libraryId: libConfig._libraryId,
+    params: { ...getGroupingQueryParams() }, rowIndex: Number(group.rowIndex) };
+  if (folderPositionTimer) clearTimeout(folderPositionTimer);
+  folderPositionTimer = setTimeout(() => { void flushFolderPosition(); }, 250);
+}
+
+async function flushFolderPosition() {
+  if (folderPositionTimer) clearTimeout(folderPositionTimer);
+  folderPositionTimer = null;
+  if (folderPositionFlush) {
+    await folderPositionFlush;
+    if (pendingFolderPosition) await flushFolderPosition();
+    return;
+  }
+  const pending = pendingFolderPosition;
+  pendingFolderPosition = null;
+  if (!pending || pending.libraryId !== libConfig._libraryId) return;
+  folderPositionFlush = (async () => {
+    const position = pending.position;
+    if (!position.fileId && position.itemIndex !== null) {
+      try {
+        const result: any = await getGroupedQueryRows(pending.params, pending.rowIndex + 1 + position.itemIndex, 1);
+        const row = result?.rows?.[0];
+        if (String(row?.group_id ?? row?.groupId) === position.folderPath && Number(row?.file?.id) > 0) position.fileId = Number(row.file.id);
+      } catch (error) { console.error('Failed to resolve Folders viewport photo:', error); }
+    }
+    if (pending.libraryId === libConfig._libraryId && !pendingFolderPosition) libConfig.album.position = position;
+  })();
+  try { await folderPositionFlush; } finally { folderPositionFlush = null; }
+  if (pendingFolderPosition) await flushFolderPosition();
+}
+onMounted(() => { uiStore.flushFolderPosition = flushFolderPosition; });
+watch(() => libConfig.album.activateTick, () => {
+  if (!uiStore.startupContentReady) return;
+  if (folderPositionTimer) clearTimeout(folderPositionTimer);
+  pendingFolderPosition = null;
+  libConfig.album.position = null;
+  folderViewportPosition.value = null;
+});
+onBeforeUnmount(() => {
+  void flushFolderPosition();
+  if (uiStore.flushFolderPosition === flushFolderPosition) uiStore.flushFolderPosition = null;
+});
 const pinnedPersonSection = computed(() => {
   if (!isPeopleAllView.value || !isPeopleAllLoaded()) return null;
   // With the native grid on, the name bar (and its Confirm all) stays pinned for the person
@@ -4266,7 +4358,7 @@ const personSuggestionCount = computed(() =>
 // flight used to set the selected person back and forth, each starting the other again
 // (LAP-064: People flickering between two people for seconds).
 let personScrollGeneration = 0;
-async function scrollToPersonSection(personId: number | null | undefined) {
+async function scrollToPersonSection(personId: number | null | undefined, itemOffset = -1) {
   const section = peopleSectionOf(personId);
   if (!section) return false;
   const generation = ++personScrollGeneration;
@@ -4274,13 +4366,19 @@ async function scrollToPersonSection(personId: number | null | undefined) {
   const requestId = currentContentRequestId;
   // The jump reports the section it lands on at once; ignore reports until it has settled.
   peopleSyncPausedUntil = performance.now() + 500;
+  const rowIndex = Number(section.rowIndex || 0) + (itemOffset < 0 ? 0 : 1 + itemOffset);
   // The native grid has its own layout: jump at once, without waiting for the page's.
   // (A jump does not report its section; the pinned name bar follows it here.)
-  if (nativeGridOn.value) { nativeTopSection.value = section; void nativeGridScrollTo(Number(section.rowIndex || 0)); }
+  if (nativeGridOn.value) {
+    nativeTopSection.value = section;
+    await nativeGridReady;
+    if (generation !== personScrollGeneration || requestId !== currentContentRequestId) return false;
+    await nativeGridScrollTo(rowIndex);
+  }
   await waitForGroupedGridLayout();
   if (generation !== personScrollGeneration) return false;
   if (requestId !== currentContentRequestId || libConfig.person.id === -1) return false;
-  gridViewRef.value?.scrollToRowIndex(Number(section.rowIndex || 0));
+  gridViewRef.value?.scrollToRowIndex(rowIndex);
   // Near the end the section may not reach the top; keep the clicked person highlighted.
   peopleSyncPausedUntil = performance.now() + 500;
   if (Number(libConfig.person.id) !== Number(personId)) {
@@ -4385,33 +4483,58 @@ function showFoldersAllView(target: string, requestId: number) {
   const keepingPlace = pendingRestoreScrollTop.value !== null;
   // The sidebar follows the grid only once the list is in place.
   folderSyncPausedUntil = Number.POSITIVE_INFINITY;
+  peopleSyncPausedUntil = Number.POSITIVE_INFINITY;
   getFileList({ peopleAll: true, foldersAll: true, personSince: personFaces.sessionSince, folderSort: FOLDER_VIEW_SORT }, requestId).then(async () => {
     if (requestId !== currentContentRequestId) return;
     // New or removed folders since the sidebar list was loaded: refresh it.
     if (groupedTimelineGroups.value.filter((g: any) => !Number(g.groupId)).length !== folderSections.list.length) void loadFolderSections(true);
+    await waitForGroupedGridLayout();
+    if (requestId !== currentContentRequestId) return;
     if (keepingPlace) {
-      await waitForGroupedGridLayout();
       folderSyncPausedUntil = performance.now() + 500;
-    } else if (!(await scrollToFolderSection(target || String(groupedTimelineGroups.value.find((g: any) => !Number(g.groupId))?.groupId || '')))) {
+    } else if (!(await scrollToFolderSection(startupFolderPosition?.folderPath || target || String(groupedTimelineGroups.value.find((g: any) => !Number(g.groupId))?.groupId || ''), startupFolderPosition))) {
       folderSyncPausedUntil = 0;
       syncFolderFromScroll(gridViewRef.value?.getScrollTop?.() ?? 0);
     }
-  }).catch(() => { folderSyncPausedUntil = 0; });
+    peopleSyncPausedUntil = performance.now() + 500;
+  }).catch(() => {
+    if (requestId !== currentContentRequestId) return;
+    folderSyncPausedUntil = 0;
+    peopleSyncPausedUntil = 0;
+  }).finally(() => {
+    if (requestId === currentContentRequestId) {
+      uiStore.startupContentReady = true;
+      startupFolderPosition = null;
+      const range = startupVisibleRange;
+      startupVisibleRange = null;
+      if (range) {
+        const folder = folderSectionIn(libConfig.album.folderPath);
+        if (folder && range.endIndex >= folder.rowIndex && range.startIndex <= folder.rowIndex + folder.count) {
+          handleVisibleRangeUpdate(range);
+        }
+      }
+    }
+  });
 }
 
-async function scrollToFolderSection(path: string) {
+async function scrollToFolderSection(path: string, position: any = null) {
   const section = folderSectionIn(path);
   if (!section) return false;
   scheduleNeighbourPrefetch(path);
+  folderViewportPosition.value = position;
   if (nativeGridOn.value) {
     // The native grid reports its section only while wheel-scrolling: ignore reports until the
     // jump has settled (the page grid underneath must still record where it landed).
     folderSyncPausedUntil = performance.now() + 500;
     nativeTopSection.value = section;
-    void nativeGridScrollTo(Number(section.rowIndex || 0));
+    await nativeGridReady;
+    await nativeGridScrollTo(Number(section.rowIndex || 0), position);
   }
   await nextTick();
-  gridViewRef.value?.scrollToRowIndex(Number(section.rowIndex || 0));
+  if (position) {
+    const row = Number(section.rowIndex || 0) + (position.itemIndex === null ? 0 : 1 + position.itemIndex);
+    gridViewRef.value?.restoreViewportPosition?.(row, position.within);
+  } else gridViewRef.value?.scrollToRowIndex(Number(section.rowIndex || 0));
   // Near the end the section may not reach the top; keep the clicked folder highlighted.
   folderSyncPausedUntil = performance.now() + 500;
   return true;
@@ -4459,6 +4582,20 @@ function applyFolderSection(group: any) {
   album.selected = false;
 }
 
+// The suggestion count jumps within the person's section; "?" keeps its separate review.
+async function handlePersonSuggestions(event: Event) {
+  const personId = Number((event as CustomEvent).detail?.personId || 0);
+  if (!isPeopleAllLoaded() || !peopleSectionOf(personId)) return;
+  const requestId = currentContentRequestId;
+  await whenPersonFacesLoaded(personId);
+  if (requestId !== currentContentRequestId) return;
+  const ids = await getCachedGroupFileIds(String(personId));
+  if (requestId !== currentContentRequestId) return;
+  const suggestions = personFaces.people.get(personId)?.suggestions;
+  const offset = ids.findIndex((id: number) => suggestions?.has(id));
+  if (offset >= 0) await scrollToPersonSection(personId, offset);
+}
+
 // A section header's "?" button: that person's suggestions only (single-person view).
 async function handlePersonReview(event: Event) {
   const { personId, name } = (event as CustomEvent).detail || {};
@@ -4477,7 +4614,14 @@ async function handlePersonReview(event: Event) {
 async function handleFaceSuggestionsChanged(event: Event) {
   const detail = (event as CustomEvent).detail || {};
   const inPeopleView = isPeopleAllView.value && isPeopleAllLoaded();
-  if (!isPersonView.value || tempViewMode.value !== 'none') return;
+  if (!isPersonView.value) return;
+  if (tempViewMode.value === 'person') {
+    if (detail.personId === libConfig.person.id && detail.reload) {
+      void enterPersonTempView(Number(libConfig.person.id), libConfig.person.name || '');
+    }
+    return;
+  }
+  if (tempViewMode.value !== 'none') return;
   if (!inPeopleView && detail.personId !== libConfig.person.id) return;
   if (detail.restack) {
     pendingRestackPersonIds.add(String(detail.personId));
@@ -4580,17 +4724,20 @@ function toggleIgnoredMode() {
   personFaces.reviewMode = false;
   personFaces.ignoredMode = !personFaces.ignoredMode;
 }
-watch(() => personFaces.ignoredMode, () => {
-  if (isPersonView.value && tempViewMode.value === 'none') void updateContent(true);
-});
-watch(() => personFaces.reviewMode, () => {
-  if (isPersonView.value && tempViewMode.value === 'none') void updateContent(true);
+watch(() => [personFaces.ignoredMode, personFaces.reviewMode], () => {
+  if (!isPersonView.value) return;
+  selectedItemIndex.value = 0;
+  scrollPosition.value = 0;
+  if (tempViewMode.value === 'person') void enterPersonTempView(Number(libConfig.person.id), libConfig.person.name || '');
+  else if (tempViewMode.value === 'none') void updateContent(true, false);
 });
 onMounted(() => {
+  window.addEventListener('lapcasa-person-suggestions', handlePersonSuggestions);
   window.addEventListener('lapcasa-face-suggestions-changed', handleFaceSuggestionsChanged);
   window.addEventListener('lapcasa-person-review', handlePersonReview);
 });
 onBeforeUnmount(() => {
+  window.removeEventListener('lapcasa-person-suggestions', handlePersonSuggestions);
   window.removeEventListener('lapcasa-face-suggestions-changed', handleFaceSuggestionsChanged);
   window.removeEventListener('lapcasa-person-review', handlePersonReview);
   stopNativeGridSection?.();
@@ -4627,10 +4774,14 @@ void listen<{ rowIndex: number }>('native-grid-section', ({ payload }) => {
 // The native grid's place (Build 46): its wheel and jumps move the page's scrollbar thumb; the page
 // grid under it does not scroll with the wheel.
 let stopNativeGridScroll: (() => void) | null = null;
-void listen<{ ratio: number }>('native-grid-scroll', ({ payload }) => {
+void listen<{ ratio: number; position?: any }>('native-grid-scroll', ({ payload }) => {
   if (!nativeGridOn.value) return;
   const maxIndex = Math.max(1, scrollbarTotal.value - scrollbarPageSize.value);
   scrollPosition.value = Math.round(Math.min(1, Math.max(0, Number(payload.ratio) || 0)) * maxIndex);
+  if (uiStore.startupContentReady && payload.position) {
+    folderViewportPosition.value = null;
+    rememberFolderPosition(payload.position);
+  }
 }).then((off) => { stopNativeGridScroll = off; });
 // Ctrl+wheel over the native grid (LAP-072): the page never sees that wheel, so the grid sends it.
 // The new tile size reaches the grid through the gridSize watcher, which keeps the pointer's row.
@@ -4666,6 +4817,8 @@ void listen<{ kind: string; personId: number; fileId?: number; name?: string; ac
       { title: 'Ignore all suggestions', kind: 'warning', okLabel: 'Ignore all', cancelLabel: 'Cancel' },
     );
     if (ok) await resolveSuggestions(false, null, personId);
+  } else if (payload.action === 'suggestions') {
+    window.dispatchEvent(new CustomEvent('lapcasa-person-suggestions', { detail: { personId } }));
   } else if (payload.action === 'review') {
     window.dispatchEvent(new CustomEvent('lapcasa-person-review', { detail: { personId, name: payload.name } }));
   }
@@ -4822,6 +4975,7 @@ function scheduleContentRefresh(task: () => void) {
 }
 
 function waitForContentLoadingPaint() {
+  if (!uiStore.startupContentReady) return nextTick();
   return new Promise<void>(resolve => {
     requestAnimationFrame(() => setTimeout(resolve, 0));
   });
@@ -4914,8 +5068,14 @@ function handleItemClicked(
   modifiers: { shiftKey?: boolean; metaKey?: boolean; ctrlKey?: boolean } = {}
 ) {
   if (!ensureGroupedFileAtIndex(index)) {
-    if (nativeGridOn.value) void loadGroupedFileAtIndex(index).then(ok => { if (ok) handleItemClicked(index, modifiers); });
-    return;
+    if (!nativeGridOn.value) return;
+    const row = loadGroupedFileAtIndex(index);
+    if (selectMode.value || modifiers.shiftKey || modifiers.ctrlKey || modifiers.metaKey) {
+      void row.then(ok => { if (ok) handleItemClicked(index, modifiers); });
+      return;
+    }
+    // A plain click selects by index. Waiting for metadata here can replay the
+    // click after the first arrow has already moved the selection.
   }
   keyboardSelectionKeepsPanelClosed.value = selectMode.value || !!(modifiers.shiftKey || modifiers.metaKey || modifiers.ctrlKey);
   const shiftKey = !!modifiers.shiftKey;
@@ -4993,6 +5153,7 @@ function handleItemDblClicked(
 // Track last selected index for shift-click range selection
 const lastSelectedIndex = ref(-1);
 const keyboardSelectionAnchorIndex = ref(-1);
+let keyboardSelectionGeneration = 0;
 
 async function hydrateSelectionRange(startIndex: number, endIndex: number) {
   const start = Math.max(0, Math.min(startIndex, endIndex));
@@ -5088,9 +5249,11 @@ function toggleKeyboardSelection(direction: 'prev' | 'next') {
   const nextIndex = direction === 'next' ? currentIndex + 1 : currentIndex - 1;
   if (currentIndex < 0 || nextIndex < 0 || nextIndex >= fileList.value.length) return false;
   if (!ensureGroupedFileAtIndex(nextIndex)) return false;
+  const generation = keyboardSelectionGeneration;
 
   checkUnsavedChanges(() => {
     void (async () => {
+      if (generation !== keyboardSelectionGeneration) return;
       if (keyboardSelectionAnchorIndex.value < 0) {
         keyboardSelectionAnchorIndex.value = currentIndex;
       }
@@ -5102,7 +5265,9 @@ function toggleKeyboardSelection(direction: 'prev' | 'next') {
 
       const start = Math.min(keyboardSelectionAnchorIndex.value, nextIndex);
       const end = Math.max(keyboardSelectionAnchorIndex.value, nextIndex);
-      if (!await hydrateSelectionRange(start, end)) {
+      const ready = await hydrateSelectionRange(start, end);
+      if (generation !== keyboardSelectionGeneration) return;
+      if (!ready) {
         toast.error(t('info_panel.selection_load_failed'));
         return;
       }
@@ -5554,6 +5719,17 @@ function handleGridScroll(event: any) {
     // Folders use the native section reports too; a resize of the hidden web grid
     // must not replace the selected folder with a section from its old layout.
     if (!nativeGridOn.value) syncFolderFromScroll(event.target.scrollTop);
+    if (!nativeGridOn.value) rememberWebFolderPosition();
+  }
+}
+
+function rememberWebFolderPosition() {
+  const anchor = gridViewRef.value?.getViewportAnchor?.();
+  const group = anchor && groupedTimelineGroups.value.findLast((g: any) => Number(g.rowIndex) <= anchor.rowIndex);
+  if (group && !Number(group.groupId)) {
+    const itemIndex = anchor.rowIndex === Number(group.rowIndex) ? null : anchor.rowIndex - Number(group.rowIndex) - 1;
+    const fileIndex = itemIndex === null ? -1 : getGroupedFileIndexForRowIndex(anchor.rowIndex);
+    rememberFolderPosition({ folderPath: String(group.groupId), itemIndex, within: anchor.within, fileId: fileList.value[fileIndex]?.id });
   }
 }
 
@@ -5610,7 +5786,9 @@ function handleScrollUpdate(newIndex: number) {
 // Keyboard navigation actions
 let keyboardRowSelectionQueue = Promise.resolve();
 function selectKeyboardRow(direction: 'up' | 'down') {
+  const generation = keyboardSelectionGeneration;
   keyboardRowSelectionQueue = keyboardRowSelectionQueue.then(async () => {
+    if (generation !== keyboardSelectionGeneration) return;
     if (getActivePreviewMode() !== 'none' || isFilmstripView.value) return;
     const grid = gridViewRef.value;
     const currentIndex = selectedItemIndex.value;
@@ -5626,7 +5804,9 @@ function selectKeyboardRow(direction: 'up' | 'down') {
     if (!anchorRow.length || !targetRow.length) return;
     const start = Math.min(...anchorRow, ...targetRow);
     const end = Math.max(...anchorRow, ...targetRow);
-    if (!await hydrateSelectionRange(start, end)) {
+    const ready = await hydrateSelectionRange(start, end);
+    if (generation !== keyboardSelectionGeneration) return;
+    if (!ready) {
       toast.error(t('info_panel.selection_load_failed'));
       return;
     }
@@ -5682,6 +5862,13 @@ const keyActions = {
     });
   },
 };
+
+function resetKeyboardRangeForNavigation(event: { shiftKey?: boolean; ctrlKey?: boolean; metaKey?: boolean; altKey?: boolean }) {
+  if (event.shiftKey || event.ctrlKey || event.metaKey || event.altKey || getActivePreviewMode() !== 'none') return;
+  keyboardSelectionGeneration++;
+  keyboardSelectionAnchorIndex.value = -1;
+  if (selectMode.value) handleSelectMode(false);
+}
 
 // Local keydown handler for navigation (prevents default browser behavior)
 function handleLocalKeyDown(event: KeyboardEvent) {
@@ -6015,8 +6202,10 @@ function handleLocalKeyDown(event: KeyboardEvent) {
   }
 
   if (event.key === 'ArrowRight' || (isFilmstrip && event.key === 'ArrowDown')) {
+    resetKeyboardRangeForNavigation(event);
     requestNavigate('next');
   } else if (event.key === 'ArrowLeft' || (isFilmstrip && event.key === 'ArrowUp')) {
+    resetKeyboardRangeForNavigation(event);
     requestNavigate('prev');
   }
 }
@@ -6184,6 +6373,7 @@ const handleKeyDown = (e: any) => {
   } else if (key === 'ArrowUp' || key === 'ArrowDown') {
     // Shift+vertical selection is dispatched once through the DOM handler.
     if (event.shiftKey && !isFilmstripView.value) return;
+    resetKeyboardRangeForNavigation(event);
     (keyActions as any)[key]();
   }
 };
@@ -7604,6 +7794,7 @@ watch(() => selectedItemIndex.value, (newIndex, oldIndex) => {
     void fetchDataRange(newIndex, Math.min(fileList.value.length, newIndex + 40));
   }
   updateSelectedImage(newIndex);
+  if (!nativeGridOn.value) void nextTick().then(rememberWebFolderPosition);
   // Keep an open image viewer in sync with the main-window selection.
   if (!suppressImageViewerSync) {
     void syncSelectionToImageViewer(newIndex);
@@ -7620,6 +7811,16 @@ watch(
   () => Boolean(isFilmstripView.value),
   (isFilmstrip) => {
     if (!isFilmstrip) stopSlideShow();
+    if (isPersonView.value) {
+      const file = fileList.value[selectedItemIndex.value];
+      const state = personFaces.people.get(Number(libConfig.person.id));
+      pendingFocusedFileId = state && (state.confirmedFaces.has(Number(file?.id))
+        || state.suggestions.has(Number(file?.id)) || state.ignored.has(Number(file?.id))) ? Number(file.id) : null;
+      selectedItemIndex.value = 0;
+      if (tempViewMode.value === 'person') void enterPersonTempView(Number(libConfig.person.id), libConfig.person.name || '');
+      else void updateContent(true, false);
+      return;
+    }
     resetGroupingState();
     void nextTick(() => gridViewRef.value?.refreshLayout?.());
   },
@@ -7804,7 +8005,7 @@ const getCurrentGroupedQueryRows = async (offset: number, limit: number) => {
     await prepareSearchThumbnails([...loaded.values()], ids.length, config.settings.thumbnailSize);
     return { rows: rows.map(row => {
       const file = isItemRow(row) ? loaded.get(Number(row.file?.id)) : null;
-      return file ? { ...row, file, isPlaceholder: false } : row;
+      return file ? { ...row, file: { ...file, search_match_label: row.file.search_match_label, search_match_section: row.file.search_match_section }, isPlaceholder: false } : row;
     }) };
   }
   if (currentQuerySource.value === 'collection' && currentCollectionId.value) {
@@ -8031,7 +8232,7 @@ async function fetchGroupedRowsRange(start: number, end: number, reverse = false
     const chunkEnd = range.end;
     let chunkNeedsLoad = false;
     for (let idx = chunkStart; idx < chunkEnd; idx++) {
-      if (groupedRows.value[idx]?.isPlaceholder) {
+      if (isPendingFileItem(groupedRows.value[idx])) {
         chunkNeedsLoad = true;
         break;
       }
@@ -8196,6 +8397,7 @@ async function refreshNativeGridForScan(albumId: number) {
 
 // LAP-062: People/Folders drawn by the native grid window, which has its own headers.
 const nativeGridOn = computed(() => config.settings.grid.nativeGrid === true && currentQuerySource.value === 'query'
+  && !isFilmstripView.value
   && (isPeopleAllQuery() || isAlbumThumbnailView.value || isCalendarDateSections.value));
 // Build 43: Calendar in date sections (Day / Month / Quarter / Year) draws through the native grid
 // too, so a Timeline jump paints in one frame as People and Folders do.
@@ -8207,14 +8409,22 @@ const isCalendarDateSections = computed(() => config.main.sidebarIndex === SIDEB
 // size changes (the window's saved size restored after startup, a resize, zoom), at most every
 // 150 ms, so the native tiles always match the page's column count.
 let nativeGridShown: { params: any; libraryId: string; tile: number } | null = null;
+let nativeGridReady: Promise<void> = Promise.resolve();
 let nativeGridRetileTimer: ReturnType<typeof setTimeout> | null = null;
 let nativeGridRetiledAt = 0;
-function showNativeGrid(params: any, libraryId: string) {
+function showNativeGrid(params: any, libraryId: string, initialRowIndex?: number, initialPosition: any = null) {
   // Face crops at the size the page's tiles request, so both share the face cache.
   const faceSize = gridSize.value * window.devicePixelRatio <= 128 ? 128 : config.settings.thumbnailSize;
   nativeGridShown = { params, libraryId, tile: gridSize.value };
-  void nativeGridShow(params, gridSize.value, faceSize, libraryId);
+  nativeGridReady = nativeGridShow(params, gridSize.value, faceSize, libraryId, initialRowIndex, initialPosition).then(() => {
+    // A repaint/retile keeps its viewport; only navigation reveals the selection.
+    if (nativeGridOn.value) return nativeGridSelect(selectedItemIndex.value, false);
+  });
 }
+function syncNativeGridSelection() {
+  if (nativeGridOn.value) void nativeGridSelect(selectedItemIndex.value);
+}
+watch(selectedItemIndex, syncNativeGridSelection);
 watch(nativeGridOn, (on) => { if (!on) nativeGridShown = null; });
 onBeforeUnmount(() => { if (nativeGridRetileTimer) clearTimeout(nativeGridRetileTimer); nativeGridShown = null; });
 watch(gridSize, () => {
@@ -8247,6 +8457,13 @@ watch(() => nativeGridOn.value
 });
 });
 
+function startupFolderRowOffset(groups: any[], position: any, folderPath: string) {
+  const target = groups.find((g: any) => String(g.groupId) === String(position?.folderPath || folderPath))
+    || groups.find((g: any) => !Number(g.groupId));
+  if (!target) return null;
+  return Math.max(Number(target.rowIndex), Number(target.rowIndex) + 1 + Number(position?.itemIndex || 0) - 8);
+}
+
 async function initializeGroupedFileList(requestId: number) {
   if (!isGroupingSupportedForCurrentView()) {
     resetGroupingState();
@@ -8260,7 +8477,9 @@ async function initializeGroupedFileList(requestId: number) {
   const initialLimit = (isPeopleAllQuery() || isAlbumThumbnailView.value)
     ? Math.max(1, Math.min(selectionChunkSize.value, Math.max(32, visibleItemCount.value)))
     : selectionChunkSize.value;
-  const groupedResult = await getCurrentGroupedQueryRows(0, initialLimit);
+  const openingFolders = isFoldersAllQuery() && !uiStore.startupContentReady;
+  // The continuous list starts with People; startup needs the saved folder's rows instead.
+  const groupedResult = await getCurrentGroupedQueryRows(0, openingFolders ? 0 : initialLimit);
   if (requestId !== currentContentRequestId) return true;
   if (!groupedResult) {
     resetGroupingState();
@@ -8327,17 +8546,22 @@ async function initializeGroupedFileList(requestId: number) {
   totalRowCount.value = normalized.totalRowCount;
   totalFileSize.value = normalized.totalSize;
   contentCountIsAuthoritative.value = true;
-  void getCurrentQueryCountAndSum().then(result => {
-    if (result && requestId === currentContentRequestId) {
-      totalDateRange.value = { count: result[0], min: result[2] ?? null, max: result[3] ?? null };
-    }
-  }).catch(() => {});
+  const updateDateRange = () => {
+    if (requestId !== currentContentRequestId) return;
+    void getCurrentQueryCountAndSum().then(result => {
+      if (result && requestId === currentContentRequestId) {
+        totalDateRange.value = { count: result[0], min: result[2] ?? null, max: result[3] ?? null };
+      }
+    }).catch(() => {});
+  };
+  if (uiStore.startupPresented === false) {
+    const stop = watch(() => uiStore.startupPresented, shown => {
+      if (shown) { stop(); updateDateRange(); }
+    });
+  } else updateDateRange();
   if (!keepPeopleRows) scrollPosition.value = 0;
   timelineData.value = [];
-  groupedRows.value = Array.from({ length: totalRowCount.value }).map((_, i) => ({
-    id: `grouped-ph-${i}`,
-    isPlaceholder: true,
-  }));
+  groupedRows.value = createVirtualFileSlots(totalRowCount.value);
 
   for (const group of normalized.groups) {
     const rowIndex = Number(group.rowIndex || 0);
@@ -8391,7 +8615,31 @@ async function initializeGroupedFileList(requestId: number) {
     }
   }
 
-  const initialFiles = applyGroupedRows(normalized.rows, 0);
+  if (!keepPeopleRows && isFoldersAllQuery() && startupFolderPosition) {
+    const savedGroup = normalized.groups.find((g: any) => String(g.groupId) === startupFolderPosition.folderPath);
+    const ids = savedGroup ? await getCachedGroupFileIds(startupFolderPosition.folderPath) : [];
+    startupFolderPosition = savedGroup ? resolveFolderPosition(startupFolderPosition, ids) : null;
+    if (requestId !== currentContentRequestId) return true;
+    folderViewportPosition.value = startupFolderPosition;
+    if (savedGroup && startupFolderPosition) {
+      applyFolderSection(savedGroup);
+      const selected = ids.indexOf(startupFolderPosition.selectedFileId);
+      pendingInitialSelectedIndex = getGroupedFileIndexForRowIndex(Number(savedGroup.rowIndex) + 1 + (selected >= 0 ? selected : startupFolderPosition.itemIndex ?? 0));
+      hasRestoredInitialSelection = false;
+    }
+  }
+  let initialOffset = 0;
+  let initialRows = normalized.rows;
+  if (openingFolders) {
+    const offset = startupFolderRowOffset(normalized.groups, startupFolderPosition, libConfig.album.folderPath);
+    if (offset !== null) {
+      initialOffset = offset;
+      const destination = await getCurrentGroupedQueryRows(initialOffset, initialLimit);
+      if (requestId !== currentContentRequestId) return true;
+      initialRows = normalizeGroupedRowsResult(destination).rows;
+    }
+  }
+  const initialFiles = applyGroupedRows(initialRows, initialOffset);
   // LAP-062: the native grid draws People/Folders from the same query. Shown once the rows are in
   // the page, which brings in its scroll bar: the width measured then is the one it keeps, so
   // the first native frame already has the tile size the page settles on.
@@ -8401,7 +8649,11 @@ async function initializeGroupedFileList(requestId: number) {
     const box = gridScrollContainerRef.value?.getBoundingClientRect();
     if (box && box.width > 0) containerWidth.value = box.width;
     nativeTopSection.value = null; // a new view: its top section is reported afresh
-    showNativeGrid(getGroupingQueryParams(), getThumbLibraryId());
+    const initialFolder = isFoldersAllQuery() && !keepPeopleRows
+      ? normalized.groups.find((g: any) => String(g.groupId) === String(startupFolderPosition?.folderPath || libConfig.album.folderPath))
+        || normalized.groups.find((g: any) => !Number(g.groupId))
+      : null;
+    showNativeGrid(getGroupingQueryParams(), getThumbLibraryId(), initialFolder?.rowIndex, startupFolderPosition);
   }
   if (visibleResult) {
     const visibleFiles = applyGroupedRows(normalizeGroupedRowsResult(visibleResult).rows, visibleOffset);
@@ -8725,6 +8977,10 @@ async function fetchMissingVisibleThumbnails(startIndex: number, endIndex: numbe
 }
 
 function handleVisibleRangeUpdate({ startIndex, endIndex }: { startIndex: number, endIndex: number }) {
+  if (!uiStore.startupContentReady && isFoldersAllQuery()) {
+    startupVisibleRange = { startIndex, endIndex };
+    return;
+  }
   syncHistogramLens(startIndex);
   // Skip if the range hasn't changed significantly
   if (lastVisibleRange.start === startIndex && lastVisibleRange.end === endIndex) {
@@ -9253,7 +9509,8 @@ async function getUnifiedSearchFileList(searchText: string, requestId: number, r
   const revision = plainSearchRevision();
   const isCurrent = () => requestId === currentContentRequestId && revision === plainSearchRevision();
   const tokens = libConfig.search.searchTokens || [];
-  const hasTypedFilter = tokens.some((token: any) => token.type !== 'raw');
+  const sharedFilters = normalizeSearchFilters(tokens);
+  const hasScope = tokens.some((token: any) => token.type === 'scope');
   const rawText = tokens.length > 0
     ? tokens.filter((token: any) => token.type === 'raw').map((token: any) => token.value).join(' ')
     : searchText;
@@ -9296,19 +9553,21 @@ async function getUnifiedSearchFileList(searchText: string, requestId: number, r
   };
   imageSearchError.value = false;
   const isDefaultModelUnsupportedLanguage =
-    !hasTypedFilter && hasNonLatinLetters(rawText);
+    sharedFilters !== null && !hasScope && hasNonLatinLetters(rawText);
+  const canSearchVisually = sharedFilters !== null && !hasScope && !isDefaultModelUnsupportedLanguage && rawText.trim().length > 0;
   imageSearchLanguageUnsupported.value = isDefaultModelUnsupportedLanguage;
   isLoading.value = true;
   timelineData.value = [];
   const publishResults = (textResult: any[], visualResult: any[], append = false) => {
     if (!isCurrent()) return;
-    const textMatches = (Array.isArray(textResult) ? textResult : []).filter(passesAlbumFilters);
+    const sections = partitionTextMatches((Array.isArray(textResult) ? textResult : []).filter(passesAlbumFilters));
+    const textMatches = sections.ordered;
     const textIds = new Set((append ? fileList.value : textMatches).map((file: any) => Number(file.id)));
     const visualMatches = (Array.isArray(visualResult) ? visualResult : [])
       .filter((file: any) => !textIds.has(Number(file.id)))
       .filter(passesAlbumFilters);
     const files = preserveLoadedThumbnails([...textMatches, ...visualMatches]);
-    contentCountIsAuthoritative.value = hasTypedFilter || isDefaultModelUnsupportedLanguage || append;
+    contentCountIsAuthoritative.value = !canSearchVisually || append;
 
     const previousCount = append ? fileList.value.length : 0;
     if (append) {
@@ -9325,14 +9584,20 @@ async function getUnifiedSearchFileList(searchText: string, requestId: number, r
     totalFileSize.value = (append ? totalFileSize.value : 0) + files.reduce((total, file) => total + Number(file.size || 0), 0);
 
     const groups = isFilmstripView.value ? [] : [
-      textMatches.length > 0
+      sections.text.length > 0
         ? {
             id: 'search-text',
-            label: localeMsg.value.search.text_matches,
+            label: !rawText.trim() && tokens.some((token: any) => ['person', 'tag', 'scene', 'object', 'text', 'ocr'].includes(token.type))
+              ? [...new Set(tokens.filter((token: any) => ['person', 'tag', 'scene', 'object', 'text', 'ocr'].includes(token.type)).map((token: any) => ({ person: 'Person', tag: 'Tag', scene: 'Scene', object: 'Object', text: 'Text (OCR)', ocr: 'Text (OCR)' } as Record<string, string>)[token.type]))].join(' + ') + ' matches'
+              : localeMsg.value.search.text_matches,
             icon: IconFileSearch,
-            files: textMatches,
-            countLabel: String(textMatches.length),
+            files: sections.text,
+            countLabel: String(sections.text.length),
           }
+        : null,
+      sections.camera.length > 0
+        ? { id: 'search-camera', label: 'Camera metadata matches', icon: IconFileSearch,
+            files: sections.camera, countLabel: String(sections.camera.length) }
         : null,
       visualMatches.length > 0
         ? {
@@ -9406,7 +9671,7 @@ async function getUnifiedSearchFileList(searchText: string, requestId: number, r
 
     // Search tiles load the indexed thumbnail directly; do not walk every
     // offscreen result through the no-op thumbnail batching loop.
-    const waitingForPictures = !append && !hasTypedFilter && !isDefaultModelUnsupportedLanguage && fileList.value.length === 0;
+    const waitingForPictures = !append && canSearchVisually && fileList.value.length === 0;
     isLoading.value = waitingForPictures;
     hasLoadedInitialResult.value = true;
     contentReady.value = !waitingForPictures;
@@ -9428,20 +9693,29 @@ async function getUnifiedSearchFileList(searchText: string, requestId: number, r
   try {
     await waitForPlainSearchCancellation();
     if (!isCurrent()) return;
-    const args = { query: rawText, fileType: Number(config.search.fileType || 0), model: 0, initialLimit: 256 };
-    const text = hasTypedFilter
+    if (hasScope && sharedFilters === null) throw new Error('This filter cannot be combined with category search');
+    const args = { query: rawText, filters: sharedFilters || [], fileType: Number(config.search.fileType || 0), model: 0, initialLimit: 256 };
+    const scope = tokens.find((token: any) => token.type === 'scope');
+    const text = scope
+      ? await invoke<any>('search_categories', {
+          query: rawText, source: scope.value, fileType: Number(config.search.fileType || 0),
+          filters: normalizeSearchFilters(tokens.filter((token: any) => token !== scope)) || [],
+        })
+      : sharedFilters === null
       ? { text_matches: await getQueryFiles(textParams, 0, 0).catch(error => { console.error('Text search failed:', error); return []; }) }
       : await invoke<any>('search_plain_photos', { ...args, phase: 'text' });
     if (!isCurrent()) return;
     const loadedText = new Map(text.text_matches.map((file: any) => [Number(file.id), file]));
-    const matchedText = Array.isArray(text.text_index)
-      ? text.text_index.map(([id, taken_date, size, width, height, rotate, album_visible]: [number, number, number, number, number, number, boolean]) => loadedText.get(Number(id))
-        || { id: Number(id), taken_date, size, width, height, rotate, album_visible, isPlaceholder: true })
+    const rawMatchedText = Array.isArray(text.text_index)
+      ? text.text_index.map(([id, taken_date, size, width, height, rotate, album_visible, file_type]: [number, number, number, number, number, number, boolean, number]) => loadedText.get(Number(id))
+        || { id: Number(id), taken_date, size, width, height, rotate, album_visible, file_type, isPlaceholder: true })
       : text.text_matches;
+    const metadataIds = new Set<number>(text.metadata_ids || []);
+    const matchedText = rawMatchedText.map((file: any) => attachSearchReasons(file, text.match_reasons?.[file.id] || [], metadataIds.has(Number(file.id))));
     const inferredIds = new Set<number>(text.inferred_ids || []);
     const textMatches = matchedText.filter((file: any) => !inferredIds.has(Number(file.id)));
     const inferredMatches = matchedText.filter((file: any) => inferredIds.has(Number(file.id)));
-    const visualTask = hasTypedFilter || isDefaultModelUnsupportedLanguage ? null
+    const visualTask = !canSearchVisually ? null
       : invoke<any>('search_plain_photos', {
         ...args, phase: 'visual', generation: text.generation, excludeIds: matchedText.map((file: any) => Number(file.id)),
       }).then(value => ({ value }), error => ({ error }));
@@ -9666,6 +9940,7 @@ async function updateContent(force = false, preserveMultiSelection = selectMode.
       showFoldersAllView(folderViewTarget, requestId);
     } else if(libConfig.album.id === null) {
       contentTitle.value = "";
+      showEmptyContent(requestId);
     } else if(libConfig.album.id === 0) {   // all files
       contentTitle.value = localeMsg.value.library.all_files;
       getFileList({}, requestId);
@@ -13104,7 +13379,8 @@ async function openImageEditor(index: number) {
   const fileId = Number(file?.id || 0);
   if (fileId <= 0 || file.file_type !== 1) return;
   imageEditorSaveAsContexts.set(fileId, getCurrentSaveAsContext(file));
-  emit('edit-requested', { file: { ...file }, folderQuery: {
+  emit('edit-requested', { file: { ...file },
+    searchResults: currentQuerySource.value === 'search' ? fileList.value : undefined, folderQuery: {
     ...currentQueryParams.value,
     searchFolder: getFolderPath(file.file_path), searchAllSubfolders: '',
     searchFileType: 1, searchFileName: '', searchQuery: null, searchTokens: null,

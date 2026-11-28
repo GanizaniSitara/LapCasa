@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Fragment>
+    <!-- Referencing this group links the prerequisite sequence into the MSI. -->
+    <ComponentGroup Id="LapCasaWebView2Prerequisite"/>
+    <Property Id="LapCasaBootstrapCommand"><![CDATA[powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -Command "$ErrorActionPreference='Stop'; $dir=New-Item -ItemType Directory -Path (Join-Path $env:TEMP ([guid]::NewGuid().ToString())); try { $file=Join-Path $dir.FullName 'MicrosoftEdgeWebview2Setup.exe'; [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; Invoke-WebRequest -UseBasicParsing 'https://go.microsoft.com/fwlink/p/?LinkId=2124703' -OutFile $file; $sig=Get-AuthenticodeSignature $file; if($sig.Status -ne 'Valid' -or $sig.SignerCertificate.GetNameInfo('SimpleName',$false) -ne 'Microsoft Corporation'){throw 'Invalid Microsoft signature'}; $p=Start-Process -FilePath $file -ArgumentList '/silent','/install' -Wait -PassThru; exit $p.ExitCode } finally { Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue; [IO.Directory]::Delete($dir.FullName) }"]]>
+    </Property>
+    <CustomAction Id="CheckLapCasaWebView2" Win64="yes" Script="vbscript" Execute="immediate" Return="check">
+      <![CDATA[
+      Dim fso, shell, roots, keys, i, version, candidate, ready, rc, record
+      Set fso = CreateObject("Scripting.FileSystemObject")
+      Set shell = CreateObject("WScript.Shell")
+      roots = Array("%ProgramFiles(x86)%", "%ProgramFiles%", "%LOCALAPPDATA%")
+      keys = Array("HKLM\SOFTWARE\WOW6432Node\", "HKLM\SOFTWARE\", "HKCU\SOFTWARE\")
+      Function HasRuntime()
+        Dim versionPattern
+        Set versionPattern = New RegExp
+        versionPattern.Pattern = "^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$"
+        HasRuntime = False
+        For i = 0 To UBound(keys)
+          version = ""
+          On Error Resume Next
+          version = shell.RegRead(keys(i) & "Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}\pv")
+          On Error GoTo 0
+          If versionPattern.Test(version) Then
+            candidate = shell.ExpandEnvironmentStrings(roots(i)) & "\Microsoft\EdgeWebView\Application\" & version & "\msedgewebview2.exe"
+            If fso.FileExists(candidate) Then
+              HasRuntime = True
+              Exit Function
+            End If
+          End If
+        Next
+      End Function
+      ready = HasRuntime()
+      If Not ready Then
+        On Error Resume Next
+        rc = shell.Run(Session.Property("LapCasaBootstrapCommand"), 0, True)
+        On Error GoTo 0
+        Set record = Session.Installer.CreateRecord(1)
+        record.StringData(0) = "LapCasa WebView2 bootstrapper exit: [1]"
+        record.StringData(1) = CStr(rc)
+        Session.Message &H04000000, record
+        ready = HasRuntime()
+      End If
+      If Not ready Then Session.Property("LAPCASA_WEBVIEW2_MISSING") = "1"
+      ]]>
+    </CustomAction>
+    <CustomAction Id="MissingLapCasaWebView2" Error="LapCasa requires the Microsoft Edge WebView2 Runtime. Setup could not install it. Connect to the internet and retry, or install the Microsoft Edge WebView2 Evergreen Runtime and run LapCasa Setup again."/>
+    <InstallExecuteSequence>
+      <Custom Action="CheckLapCasaWebView2" Before="MissingLapCasaWebView2">NOT REMOVE</Custom>
+      <Custom Action="MissingLapCasaWebView2" Before="InstallInitialize">NOT REMOVE AND LAPCASA_WEBVIEW2_MISSING</Custom>
+    </InstallExecuteSequence>
+  </Fragment>
+</Wix>

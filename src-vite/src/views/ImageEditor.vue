@@ -5,6 +5,10 @@
     :data-inline-editor="embedded ? true : undefined" :data-file-id="fileInfo?.id">
     <div v-if="embedded" class="h-9 shrink-0 flex items-center gap-2 px-3">
       <span class="truncate">{{ fileInfo?.name }}</span>
+      <div v-if="searchResults" class="flex shrink-0 gap-1" role="group" aria-label="Navigate photos in">
+        <button class="btn btn-xs" :aria-pressed="folderFiles === searchPhotos" :class="{ 'btn-active': folderFiles === searchPhotos }" @click="changeNavigationScope('search')">Search results</button>
+        <button class="btn btn-xs" :aria-pressed="folderFiles !== searchPhotos" :class="{ 'btn-active': folderFiles !== searchPhotos }" @click="changeNavigationScope('album')">Album</button>
+      </div>
       <!-- Equal grid columns: A, A|B and A|A all take the widest button's size (LAP-105) -->
       <div class="ml-auto grid grid-flow-col auto-cols-fr gap-1" role="group" aria-label="Photo comparison">
         <button class="btn btn-xs" :class="comparisonMode === 'single' ? 'btn-active' : ''" aria-label="Single photo" :aria-pressed="comparisonMode === 'single'" @click="setComparisonMode('single')">A</button>
@@ -41,11 +45,14 @@
           <VirtualScroll ref="editorStrip" :items="folderFiles" :item-size="42" :grid-items="1"
             class="min-w-0 flex-1 no-scrollbar" direction="horizontal" :buffer="3" :emit-update="true" @update="hydrateFilmstrip">
             <template #default="{ item }">
-              <button class="w-10 h-10 p-0.5 border rounded-[2px] overflow-hidden"
-                :class="item.id === fileInfo?.id ? 'border-primary' : 'border-transparent'"
+              <button class="w-10 h-10 p-0.5 border border-transparent rounded-none overflow-hidden flex items-center justify-center"
                 :data-file-id="item.id" :title="item.name || ''" @click="queuePhoto(item.id)">
+                <span class="relative inline-flex min-w-0 max-w-full max-h-full">
                 <img v-if="item.file_path" :src="getThumbUrl(item.id, false, 0, item.modified_at, item.id === fileInfo?.id ? fileInfo.edits : item.edits)"
-                  class="w-full h-full object-contain" draggable="false" alt="" />
+                  class="max-w-full max-h-[calc(2.25rem-2px)] object-contain" draggable="false" alt="" />
+                <span v-if="item.id === fileInfo?.id" data-photo-selection-frame
+                  class="pointer-events-none absolute inset-0 border-2 border-[#009eff] rounded-none shadow-[inset_0_0_0_1px_white]"></span>
+                </span>
               </button>
             </template>
           </VirtualScroll>
@@ -53,7 +60,7 @@
             aria-label="Next photo" @click="navigatePhoto(1)">›</button>
         </div>
         <div class="flex w-full flex-1 min-h-0 gap-2" :data-editor-comparison="comparisonMode !== 'single' ? comparisonMode : undefined">
-          <figure v-if="comparisonMode !== 'single'" class="relative flex-1 min-w-0 overflow-hidden rounded-box border border-base-content/5"
+          <figure v-if="comparisonMode !== 'single'" class="relative flex-1 min-w-0 overflow-hidden border border-base-content/5 bg-[#858585]"
             :class="comparisonMode === 'photos' ? 'cursor-pointer' : ''"
             :style="{ order: comparisonMode === 'photos' && activeComparisonSide === 'left' ? 1 : 0 }"
             :data-comparison-pane="comparisonMode === 'photos' && activeComparisonSide === 'left' ? 'right' : 'left'"
@@ -73,7 +80,8 @@
           :data-comparison-pane="comparisonMode === 'single' ? undefined : comparisonMode === 'original' ? 'right' : activeComparisonSide"
           :data-file-id="fileInfo.id"
           :style="{ order: comparisonMode === 'original' || activeComparisonSide === 'right' ? 1 : 0 }"
-          class="relative min-w-0 flex-1 rounded-box overflow-hidden border bg-base-300/30 shadow-sm cursor-default"
+           :data-colour-picker="activeTool === 'Neutral Color Picker' || activeTool === 'Temperature Picker'"
+          class="relative min-w-0 flex-1 overflow-hidden border bg-[#858585] shadow-sm cursor-default"
           :class="[
             comparisonMode === 'single' ? 'border-base-content/5' : 'border-primary',
             activeTool === 'Crop' && cropStatus === 1 && !isPreviewingCrop ? 'cursor-crosshair' : ''
@@ -99,7 +107,8 @@
                 :class="ring.kind === 'target' ? 'border-red-500' : 'border-dashed border-sky-400'"
                 :style="{ left: `${ring.x - ring.r}px`, top: `${ring.y - ring.r}px`, width: `${ring.r * 2}px`, height: `${ring.r * 2}px`, boxShadow: '0 0 0 1px rgba(0,0,0,0.5)' }"></div>
             </template>
-            <span v-if="comparisonMode !== 'single'" class="absolute left-2 top-8 z-40 bg-base-100/90 text-base-content px-1.5 rounded-full text-[10px] font-semibold pointer-events-none"
+            <span v-if="comparisonMode !== 'single' || activeLuckyStep > 0" class="absolute left-2 z-40 bg-base-100/90 text-base-content px-1.5 rounded-full text-[10px] font-semibold pointer-events-none"
+              :class="comparisonMode === 'single' ? 'top-2' : 'top-8'"
               data-comparison-filter-pill="selected">{{ selectedPaneFilterPill }}</span>
 
             <template v-if="imageSrc">
@@ -275,13 +284,10 @@
                     </span>
                     <span class="leading-3 text-center">{{ tool }}</span>
                   </button>
-                  <!-- I'm Feeling Lucky is a six-step cycle: each click moves one step (LAP-043 / LAP-085);
-                       each step is also its own button, one click and one undoable step (LAP-100).
-                       The styles sit straight under the Lucky row, a notch pointing up at Lucky (LAP-105). -->
-                  <div v-if="tool==='Auto Color'" class="col-span-3 relative -mt-1 rounded border border-base-content/20 bg-base-300/60 px-1.5 pt-1.5 pb-1"
+                  <details v-if="tool==='Auto Color'" class="col-span-3 relative -mt-1 rounded border border-base-content/20 bg-base-300/60 px-1.5 py-1"
                     data-lucky-cycle title="I'm Feeling Lucky: 5 styles + Original. Click a style, or click I'm Feeling Lucky to move to the next one.">
-                    <span aria-hidden="true" class="absolute -top-[5px] left-[calc(16.67%-5px)] w-2.5 h-2.5 rotate-45 border-l border-t border-base-content/20 bg-base-300"></span>
-                    <div class="relative flex items-center gap-1">
+                    <summary class="cursor-pointer">Lucky variations</summary>
+                    <div class="relative flex items-center gap-1 mt-1">
                       <button v-for="step in LUCKY_CYCLE" :key="step.index" type="button" :data-lucky-step="step.index"
                         :data-active="step.index === activeLuckyStep ? 'true' : undefined" :aria-pressed="step.index === activeLuckyStep"
                         class="flex-1 h-7 rounded border text-[11px]"
@@ -289,7 +295,7 @@
                         :disabled="cropStatus===1 || !imageReady" :title="step.title" @click="selectLuckyStep(step.index)">{{ step.short }}</button>
                     </div>
                     <span class="block text-center text-[10px] text-primary font-medium mt-0.5" data-lucky-cycle-label>{{ luckyCycleLabel }}</span>
-                  </div>
+                  </details>
                 </template>
                 <!-- Rotation in the third cell of the last row, each button labelled (LAP-105) -->
                 <div class="flex items-start justify-center gap-0.5" data-editor-rotation>
@@ -308,8 +314,6 @@
                   @change="onSliderChange" @dblclick="resetFillLight" />
                 <span class="absolute right-1 -top-3.5 text-[10px] tabular-nums text-base-content/60 pointer-events-none" data-fill-light-value>{{ picasaTools.fillLight }}</span>
               </label>
-              <button class="btn btn-sm btn-ghost w-full mt-3" :disabled="cropStatus === 1 || isProcessing"
-                @click="exportDialog?.showModal()">Export…</button>
             </template>
             <template v-else-if="editorTab==='tuning'">
               <label v-for="control in tuningTools" :key="control.key" class="relative block text-center my-4">{{ control.label }}
@@ -516,11 +520,11 @@
             </template>
             <template v-else-if="activeTool==='Neutral Color Picker'">
               <p>Click a white or gray area of the photo.</p>
-              <button class="btn btn-sm btn-ghost" @click="activeTool=''">Cancel</button>
+              <button class="btn btn-sm btn-ghost" data-colour-picker-cancel @click="cancelActiveTool">Cancel<span class="opacity-70 ml-1 text-[10px]">Esc</span></button>
             </template>
             <template v-else-if="activeTool==='Temperature Picker'">
               <p>Click something in the photo that should be white or gray: Color Temperature is set so it turns neutral.</p>
-              <button class="btn btn-sm btn-ghost" @click="activeTool=''">Cancel</button>
+              <button class="btn btn-sm btn-ghost" data-colour-picker-cancel @click="cancelActiveTool">Cancel<span class="opacity-70 ml-1 text-[10px]">Esc</span></button>
             </template>
             <template v-else>
               <label>Amount<input aria-label="Effect amount" v-model.number="effectAmount" type="range" min="0" max="100" class="range range-xs w-full" /></label>
@@ -553,8 +557,7 @@
               <button class="btn btn-xs btn-ghost px-1" :aria-label="`Remove Automask ${i + 1}`" title="Remove" @click="removeLight(i)">×</button>
             </div>
           </div>
-        </div>
-        <div class="shrink-0 px-2 pb-2">
+          <div class="pb-2">
           <!-- A long step name wraps to a second line inside the button rather than being cut off;
                normal weight keeps the usual ones ("Undo I'm Feeling Lucky") on one line (LAP-105) -->
           <div class="flex gap-1 mt-3" data-editor-history>
@@ -573,6 +576,9 @@
               :disabled="!canRevertOriginal || isProcessing" @click="revertToOriginal">Revert to Original</button>
           </div>
           <p v-if="historyError" role="alert" class="text-error">{{ historyError }}</p>
+          </div>
+          <button v-if="!activeTool && editorTab==='basic'" class="btn btn-sm btn-ghost w-full mt-3" :disabled="cropStatus === 1 || isProcessing"
+            @click="exportDialog?.showModal()">Export…</button>
         </div>
         <div class="shrink-0 p-2 mt-2 border border-base-content/10 rounded" data-editor-histogram>
           <ImageHistogram v-if="histogramReady" editor ref="histogramRef" :source="histogramSource" :adjustments="histogramAdjustments" :apply-adjustments="true" :crop="histogramCrop" :rotate="displayRotate" :flip-horizontal="isFlippedX" :flip-vertical="isFlippedY" />
@@ -583,13 +589,13 @@
           </button>
           <PointCurves v-if="config.imageEditor.curvesOpen" :model-value="picasaTools.curves" :disabled="!imageReady || isProcessing || cropStatus===1"
             @preview="curveDraft=$event" @change="commitCurves" />
-          <p class="mt-1">{{ fileInfo?.e_model }} · {{ imageWidth }} × {{ imageHeight }}</p>
+          <p class="mt-1">{{ fileInfo?.e_model }} · {{ fileInfo?.width }} × {{ fileInfo?.height }}</p>
         </div>
       </aside>
     </div>
 
     <StatusBar v-if="fileInfo" is-embedded show-scale :show-position="embedded" class="shrink-0"
-      :selected-file="{ ...fileInfo, width: imageWidth || fileInfo.width, height: imageHeight || fileInfo.height }"
+      :selected-file="fileInfo"
       :selected-item-index="folderIndex" :total-file-count="folderFiles.length" :image-scale="scale" />
 
     <div v-if="fileInfo && !embedded" data-editor-toolbar class="h-10 shrink-0 flex items-center px-4 gap-2">
@@ -673,7 +679,7 @@ import {
   IconSplitOn,
 } from '@/common/icons';
 
-const props = withDefaults(defineProps<{ embedded?: boolean; initialFile?: any; folderQuery?: any }>(), { embedded: false });
+const props = withDefaults(defineProps<{ embedded?: boolean; initialFile?: any; folderQuery?: any; searchResults?: any[] }>(), { embedded: false });
 const exportDialog = ref<HTMLDialogElement | null>(null);
 const emit = defineEmits(['back']);
 const router = useRouter();
@@ -703,7 +709,18 @@ const otherComparisonSrc = computed(() => {
   const snapshot = imageEditState(file.edits);
   return same && !snapshot.revision && !snapshot.auto_enhance ? `${src}${src.includes('?') ? '&' : '?'}original=1` : src;
 });
-const folderFiles = ref<any[]>(props.initialFile ? [{ ...props.initialFile }] : []);
+const searchPhotos = ref<any[]>(props.searchResults?.filter(file => file.file_type === 1) ?? []);
+const folderFiles = ref<any[]>(props.searchResults ? searchPhotos.value : (props.initialFile ? [{ ...props.initialFile }] : []));
+let lastSearchPhoto = props.initialFile?.id;
+let otherLastSearchPhoto = lastSearchPhoto;
+// Picture matches can arrive after a word match has already opened in the editor.
+watch(() => props.searchResults?.length, (count, previous) => {
+  if (count === undefined || previous === undefined || !props.searchResults) return;
+  for (let i = previous; i < count; i++) {
+    const file = props.searchResults[i];
+    if (file.file_type === 1) searchPhotos.value.push(file);
+  }
+});
 const folderIndex = computed(() => folderFiles.value.findIndex(file => file.id === fileInfo.value?.id));
 const editorStrip = ref<any>(null);
 const editorRoot = ref<HTMLElement | null>(null);
@@ -743,6 +760,7 @@ function setComparisonMode(mode: 'single' | 'photos' | 'original') {
       otherComparisonFile.value = { ...fileInfo.value };
       otherComparisonFolder = stripFolder;
       otherComparisonFiles = folderFiles.value;
+      otherLastSearchPhoto = lastSearchPhoto;
       activeComparisonSide.value = 'left';
     }
     comparisonMode.value = mode;
@@ -759,6 +777,7 @@ function selectOtherComparisonPhoto() {
     otherComparisonFile.value = { ...fileInfo.value };
     [stripFolder, otherComparisonFolder] = [otherComparisonFolder, stripFolder];
     [folderFiles.value, otherComparisonFiles] = [otherComparisonFiles, folderFiles.value];
+    [lastSearchPhoto, otherLastSearchPhoto] = [otherLastSearchPhoto, lastSearchPhoto];
     activeComparisonSide.value = activeComparisonSide.value === 'left' ? 'right' : 'left';
     await switchPhoto(otherId);
     await nextTick();
@@ -767,12 +786,38 @@ function selectOtherComparisonPhoto() {
 }
 
 async function loadFolderFilmstrip() {
-  const ids = await getQueryFileIds(props.folderQuery);
-  if (editorUnmounted) return;
-  folderFiles.value = (ids || [fileInfo.value.id]).map((id: number) => id === fileInfo.value.id ? { ...fileInfo.value } : { id });
+  if (!props.searchResults) {
+    const ids = await getQueryFileIds(props.folderQuery);
+    if (editorUnmounted) return;
+    folderFiles.value = (ids || [fileInfo.value.id]).map((id: number) => id === fileInfo.value.id ? { ...fileInfo.value } : { id });
+  }
   await nextTick();
   centerFilmstripSelection();
   await hydrateFilmstrip(Math.max(0, folderIndex.value - 3), Math.min(folderFiles.value.length - 1, folderIndex.value + 20));
+}
+
+function changeNavigationScope(scope: 'search' | 'album') {
+  photoNavigation = photoNavigation.then(async () => {
+    if (editorUnmounted || !props.searchResults || (scope === 'search') === (folderFiles.value === searchPhotos.value)) return;
+    const current = fileInfo.value;
+    if (scope === 'album') {
+      const path = getFolderPath(current.file_path);
+      const ids = await getQueryFileIds({ ...props.folderQuery, searchFolder: path });
+      if (editorUnmounted) return;
+      if (!ids?.includes(current.id)) throw new Error('Could not open the album for this photo.');
+      lastSearchPhoto = current.id;
+      stripFolder = path;
+      folderFiles.value = ids.map((id: number) => id === current.id ? current : { id });
+    } else {
+      const id = searchPhotos.value.some(file => file.id === current.id) ? current.id : lastSearchPhoto;
+      folderFiles.value = searchPhotos.value;
+      stripFolder = '';
+      await switchPhoto(id);
+    }
+    await nextTick();
+    centerFilmstripSelection();
+    await hydrateFilmstrip(Math.max(0, folderIndex.value - 3), Math.min(folderFiles.value.length - 1, folderIndex.value + 20));
+  }).catch(error => { historyError.value = String(error); });
 }
 
 async function switchPhoto(fileId: number) {
@@ -816,7 +861,7 @@ function queuePhoto(fileId: number) {
 // Past the first or last photo, continue into the neighbouring folder in the main
 // window's Folders order (as Up/Down does there), skipping folders without pictures.
 async function crossFolder(direction: number) {
-  if (!props.folderQuery || !stripFolder) return;
+  if (props.searchResults || !props.folderQuery || !stripFolder) return;
   const sections = await loadFolderSections();
   const start = sections.findIndex(section => section.path === stripFolder);
   if (start < 0) return;
@@ -3215,6 +3260,8 @@ const setEditParams = (overrides: { fileName?: string; destFilePath?: string; ou
     saturation: saturation.value !== 100 ? saturation.value / 100.0 : null,
     sourceFileId: Number(fileInfo.value.id),
     autoEnhance: !!savedEditState.value.auto_enhance,
+    autoEnhancePreset: savedEditState.value.auto_enhance_preset || 1,
+    luckyDenoise: !!savedEditState.value.lucky_denoise,
     redEye: redEye.value,
     picasa: JSON.parse(JSON.stringify(picasaTools.value)),
   };
@@ -4141,7 +4188,7 @@ function resetFillLight() {
 let baseSignature='';
 function recipeBaseSignature(doc:any) {
   const {curves, lastStep, ...tools}=doc.recipe?.picasa || {};
-  return JSON.stringify([doc.auto_enhance,doc.auto_enhance_preset || 1,doc.recipe?.redEye,tools]);
+  return JSON.stringify([doc.auto_enhance,doc.auto_enhance_preset || 1,!!doc.lucky_denoise,doc.recipe?.redEye,tools]);
 }
 function refreshBasePreview() {
   const doc=savedEditState.value;
@@ -4173,6 +4220,11 @@ watch([rotate, isFlippedX, isFlippedY, cropAngle, cropStatus, brightness, contra
 </script>
 
 <style scoped>
+[data-editor-image-space][data-colour-picker="true"],
+[data-editor-image-space][data-colour-picker="true"] img {
+  cursor: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24'%3E%3Cg fill='white' stroke='black' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M14.5 4.5l5 5M17 2.5a2.1 2.1 0 0 1 3 3l-2 2-3-3z'/%3E%3Cpath d='M15 7l-9.5 9.5L4 20l3.5-1.5L17 9'/%3E%3C/g%3E%3C/svg%3E") 4 20, crosshair;
+}
+
 .crop-box-active {
   position: absolute;
   border: 1px solid rgba(255, 255, 255, 0.95);

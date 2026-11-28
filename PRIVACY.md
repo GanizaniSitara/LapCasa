@@ -38,6 +38,7 @@ Maps start in Offline/local mode, including after upgrading older provider setti
 
 - Opening external links such as the project website or GitHub repository in your browser
 - Downloading optional model packs after you review and accept the displayed provider terms, or requesting the separate GPU add-on. The download provider and its infrastructure receive normal connection information such as your IP address; your photo library is not uploaded.
+- Downloading optional FFmpeg media tools on Windows x64 requires explicit licence acceptance. The pinned archive comes from Gyan Doshi at gyan.dev; the provider and its delivery infrastructure receive your IP address and the requested download URL. Photos, filenames and library data are not sent. A first-use notice or choosing Not now makes no network request. The consent receipt stays local.
 - Online maps request tiles from the selected provider: OpenStreetMap, Esri satellite imagery, or Tianditu when configured. Tile coordinates reveal the geographic area being viewed, and the provider receives your IP address and normal connection information. A Tianditu token is sent to Tianditu as part of its tile requests.
 - Importing an image from a web URL contacts that URL and any redirect destination to download the image. The source receives your IP address and the requested URL.
 - Opening a location in an external maps app passes its coordinates to that app, with a generic LapCasa label instead of the photo's filename. Review the external app's privacy terms before using it.

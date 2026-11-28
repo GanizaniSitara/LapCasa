@@ -6,6 +6,7 @@
       'pointer-events-none': uiStore.inputStack.some((name: string) => !name.startsWith('SearchBox:')),
     }"
     @wheel="onWheel"
+    @pointerdown.capture="cancelViewportRestoration"
     @dragstart.capture.prevent
   >
     <VirtualScroll
@@ -197,6 +198,9 @@ const props = withDefaults(defineProps<{
   albumView?: boolean;
   // The page shows this view through the native grid window (Content decides).
   nativeGrid?: boolean;
+  nativeRowIndex?: number;
+  nativeRowOffset?: number;
+  resumePosition?: boolean;
   dedupStatuses?: Record<number, 'keep' | 'dup'>;
   draggedFileIds?: Set<number>;
   gridSize: number;
@@ -220,6 +224,8 @@ const props = withDefaults(defineProps<{
   peopleView: false,
   albumView: false,
   nativeGrid: false,
+  nativeRowOffset: 0,
+  resumePosition: false,
   dedupStatuses: () => ({}),
   draggedFileIds: () => new Set<number>(),
   gridSize: 120,
@@ -588,7 +594,8 @@ watch(() => [props.gridSize, props.gridColumns, config.settings.grid.style, isFi
   await nextTick();
   if (anchorVersion !== layoutAnchorVersion) return;
 
-  if (!indexedGrid.value) centerItem(props.selectedItemIndex);
+  if (nativeGridActive.value || restoringViewport.value) restoreNativeViewport();
+  else if (!indexedGrid.value) centerItem(props.selectedItemIndex);
 
   if (layoutTransitionTimer) clearTimeout(layoutTransitionTimer);
   layoutTransitionTimer = setTimeout(() => {
@@ -638,20 +645,14 @@ watch(layoutContentHeight, (newHeight) => {
 });
 
 watch(() => props.selectedItemIndex, (newValue) => {
-  if (newValue !== -1) {
+  if (newValue !== -1 && !restoringViewport.value) {
     scrollToItem(newValue);
   }
 });
 
 onMounted(() => {
   if (containerRef.value) {
-    resizeObserver = new ResizeObserver(() => {
-      // updateColumnCount(); // merged into updateLayout
-      updateLayout();
-      if (props.selectedItemIndex !== -1) {
-        scrollToItem(props.selectedItemIndex);
-      }
-    });
+    resizeObserver = new ResizeObserver(refreshViewportAfterResize);
     resizeObserver.observe(containerRef.value);
     updateLayout();
 
@@ -664,6 +665,26 @@ onMounted(() => {
 
 // LAP-062: in People/Folders the native grid window covers this grid's area (when enabled).
 const nativeGridActive = computed(() => props.nativeGrid && !isFilmstripView.value);
+const viewportRestorationCancelled = ref(false);
+const restoringViewport = computed(() => props.resumePosition && !viewportRestorationCancelled.value);
+function cancelViewportRestoration() { viewportRestorationCancelled.value = true; }
+// The web grid can paint before the native child during startup maximization.
+// Keep that frame at the native section, rather than the saved selected person.
+function restoreNativeViewport() {
+  if ((!nativeGridActive.value && !restoringViewport.value) || props.nativeRowIndex === undefined) return;
+  const box = boxAt(props.nativeRowIndex);
+  if (box) scrollToPosition(box.y + box.height * props.nativeRowOffset);
+}
+async function refreshViewportAfterResize() {
+  updateLayout();
+  await nextTick();
+  if (nativeGridActive.value || restoringViewport.value) restoreNativeViewport();
+  else if (props.selectedItemIndex !== -1) scrollToItem(props.selectedItemIndex);
+}
+watch(() => props.nativeRowIndex, async () => {
+  await nextTick();
+  restoreNativeViewport();
+});
 let nativeGridObserver: ResizeObserver | null = null;
 // Only the grid that placed the native window may hide it (other grids on the page are inactive).
 let nativeGridPlaced = false;
@@ -862,6 +883,7 @@ function onScroll(e: Event) {
 }
 
 function onWheel(e: WheelEvent) {
+  cancelViewportRestoration();
   if (isFilmstripView.value && scroller.value) {
     const isHorizontal = config.settings.grid.previewPosition < 2;
     if (isHorizontal) {
@@ -877,6 +899,7 @@ function onWheel(e: WheelEvent) {
 
 function onKeyDown(e: KeyboardEvent) {
   if (isEditableTarget(e.target)) return;
+  if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Home', 'End', 'PageUp', 'PageDown'].includes(e.key)) cancelViewportRestoration();
   // Prevent default scrolling for arrow keys and spacebar
   if (['ArrowUp', 'ArrowDown', 'Space', ' '].includes(e.key)) {
     e.preventDefault();
@@ -996,10 +1019,30 @@ function scrollToRowIndex(rowIndex: number) {
   scrollToPosition(nextScrollTop);
 }
 
+function restoreViewportPosition(rowIndex: number, within: number) {
+  const box = boxAt(rowIndex);
+  if (box) scrollToPosition(box.y + box.height * within);
+}
+
 // Top of a row in the grouped layout (e.g. a People section header), or -1.
 function getRowTop(rowIndex: number) {
   const box = boxAt(rowIndex);
   return box ? box.y : -1;
+}
+
+function getViewportAnchor() {
+  const top = getScrollTop();
+  let lo = 0, hi = renderItems.value.length - 1, index = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const box = boxAt(mid);
+    if (box && box.y <= top) { index = mid; lo = mid + 1; }
+    else hi = mid - 1;
+  }
+  if (index < 0) return null;
+  const box = boxAt(index)!;
+  while (index > 0 && boxAt(index - 1)?.y === box.y) index--;
+  return { rowIndex: index, within: Math.max(0, Math.min(1, (top - box.y) / Math.max(1, box.height))) };
 }
 
 function getColumnCount() {
@@ -1260,7 +1303,9 @@ defineExpose({
   scrollToItem,
   scrollToPosition,
   scrollToRowIndex,
+  restoreViewportPosition,
   getRowTop,
+  getViewportAnchor,
   getScrollTop,
   centerItem,
   refreshLayout: updateLayout,

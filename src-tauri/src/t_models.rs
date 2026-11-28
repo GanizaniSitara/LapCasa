@@ -14,6 +14,17 @@ struct ModelFile {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
+struct ArchiveMember {
+    path: String,
+    name: String,
+    bytes: u64,
+    sha256: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct Archive { files: Vec<ArchiveMember> }
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
 struct Pack {
     id: String,
     label: String,
@@ -25,6 +36,9 @@ struct Pack {
     restriction: String,
     unavailable: String,
     files: Vec<ModelFile>,
+    // Omitted for model packs: their existing consent revisions stay unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    archive: Option<Archive>,
 }
 
 impl Pack {
@@ -39,7 +53,7 @@ impl Pack {
         }
         if !self.unavailable.is_empty() { return Err(self.unavailable.clone()); }
         if self.files.is_empty() || self.files.iter().any(|f| {
-            !f.url.starts_with("https://huggingface.co/") || f.name.contains(['/', '\\'])
+            !(f.url.starts_with("https://huggingface.co/") || (self.id == "ffmpeg" && f.url.starts_with("https://www.gyan.dev/ffmpeg/builds/packages/"))) || f.name.contains(['/', '\\'])
                 || f.name.starts_with('.') || f.bytes == 0 || f.sha256.len() != 64
         }) { return Err("Model download source is not verified".into()); }
         Ok(())
@@ -52,11 +66,26 @@ fn catalogue() -> &'static [Pack] {
 }
 
 fn pack(id: &str) -> Result<&'static Pack, String> {
-    catalogue().iter().find(|p| p.id == id).ok_or_else(|| "Unknown model pack".into())
+    catalogue().iter().chain(tool_catalogue()).find(|p| p.id == id).ok_or_else(|| "Unknown model pack".into())
+}
+
+fn tool_catalogue() -> &'static [Pack] {
+    static PACKS: OnceLock<Vec<Pack>> = OnceLock::new();
+    PACKS.get_or_init(|| {
+        let mut packs: Vec<Pack> = serde_json::from_str(include_str!("media_tool_catalog.json")).expect("fixed tool catalogue");
+        if !cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+            for pack in &mut packs { pack.unavailable = "The managed FFmpeg download is currently available for Windows x64 only.".into(); }
+        }
+        packs
+    })
 }
 
 fn root() -> Result<PathBuf, String> {
     Ok(crate::t_config::get_app_data_dir()?.join("models/packs"))
+}
+
+fn pack_root(pack: &Pack) -> Result<PathBuf, String> {
+    if pack.id == "ffmpeg" { Ok(crate::t_config::get_app_data_dir()?.join("tools/packs")) } else { root() }
 }
 
 fn installed_dir(root: &Path, pack: &Pack) -> PathBuf {
@@ -73,10 +102,15 @@ struct Receipt {
 }
 
 fn files_present(pack: &Pack, dir: &Path) -> bool {
+    if let Some(archive) = &pack.archive {
+        return !archive.files.is_empty() && archive.files.iter().all(|f|
+            std::fs::metadata(dir.join(&f.name)).is_ok_and(|m| m.is_file() && m.len() == f.bytes));
+    }
     pack.files.iter().all(|f| std::fs::metadata(dir.join(&f.name)).is_ok_and(|m| m.is_file() && m.len() == f.bytes))
 }
 
 fn bundled_present(pack: &Pack, dir: &Path) -> bool {
+    if pack.archive.is_some() { return false; }
     // Retain the exact orientation-classifier export shipped by existing builds.
     // New downloads use the pinned provider export instead.
     pack.files.iter().all(|f| {
@@ -123,6 +157,14 @@ pub fn missing(id: &str) -> String {
     format!("{label} models are not installed. Open Settings > Search > Model downloads.")
 }
 
+/// Managed tools never use a PATH executable or a previously bundled binary.
+pub fn media_tool_path(name: &str) -> Option<PathBuf> {
+    if !matches!(name, "ffmpeg.exe" | "ffprobe.exe") { return None; }
+    let pack = pack("ffmpeg").ok()?;
+    let dir = installed_dir(&pack_root(pack).ok()?, pack);
+    (pack.unavailable.is_empty() && installed(pack, &dir)).then(|| dir.join(name))
+}
+
 #[derive(Serialize)]
 pub struct PackStatus {
     #[serde(flatten)]
@@ -132,6 +174,17 @@ pub struct PackStatus {
     installed: bool,
     bundled: bool,
     downloading: bool,
+}
+
+#[tauri::command]
+pub async fn media_tool_status() -> Result<PackStatus, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let p = pack("ffmpeg")?;
+        let active = ACTIVE.lock().map_err(|e| e.to_string())?;
+        Ok(PackStatus { pack:p.clone(), revision:p.revision(), total_bytes:p.files.iter().map(|f|f.bytes).sum(),
+            installed:installed(p, &installed_dir(&pack_root(p)?, p)), bundled:false,
+            downloading:active.as_ref().is_some_and(|a| a.id == p.id) })
+    }).await.map_err(|e| e.to_string())?
 }
 
 struct Active {
@@ -214,6 +267,38 @@ async fn cancelled(cancel: &AtomicBool) {
     while !cancel.load(Ordering::Acquire) { tokio::time::sleep(std::time::Duration::from_millis(100)).await; }
 }
 
+fn extract_verified_archive(pack: &Pack, dir: &Path, cancel: &AtomicBool) -> Result<(), String> {
+    use std::io::{Read, Write};
+    let Some(members) = &pack.archive else { return Ok(()) };
+    if pack.files.len() != 1 || members.files.is_empty() { return Err("Invalid tool archive".into()); }
+    let source = dir.join(&pack.files[0].name);
+    let mut archive = zip::ZipArchive::new(std::fs::File::open(&source).map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;
+    for member in &members.files {
+        check_cancel(cancel)?;
+        if member.name.contains(['/', '\\']) || member.name.starts_with('.') { return Err("Invalid tool filename".into()); }
+        let mut input = archive.by_name(&member.path).map_err(|e|e.to_string())?;
+        if input.size()!=member.bytes || input.is_dir() || input.unix_mode().is_some_and(|m|m & 0o170000 == 0o120000) {
+            return Err("Unexpected tool archive member".into());
+        }
+        let mut output = std::fs::OpenOptions::new().create_new(true).write(true).open(dir.join(&member.name)).map_err(|e|e.to_string())?;
+        let mut digest=Sha256::new(); let mut received=0u64; let mut buffer=[0u8;65536];
+        loop {
+            check_cancel(cancel)?;
+            let n=input.read(&mut buffer).map_err(|e|e.to_string())?;
+            if n==0 { break; }
+            received+=n as u64;
+            if received>member.bytes { return Err("Tool exceeds verified size".into()); }
+            output.write_all(&buffer[..n]).map_err(|e|e.to_string())?; digest.update(&buffer[..n]);
+        }
+        if received!=member.bytes || format!("{:x}",digest.finalize())!=member.sha256 {
+            return Err("Tool failed size or checksum verification; nothing was activated".into());
+        }
+        output.sync_all().map_err(|e|e.to_string())?;
+    }
+    std::fs::remove_file(source).map_err(|e|e.to_string())?;
+    Ok(())
+}
+
 // All files and their licence receipt become visible as one immutable pack.
 // A failed or cancelled attempt never modifies a previously installed pack.
 async fn stage_pack(
@@ -232,6 +317,12 @@ async fn stage_pack(
         }
         check_cancel(cancel)?;
         notify("Verifying", bytes);
+        if pack.archive.is_some() {
+            let p=pack.clone(); let dir=staging.clone();
+            // Extraction is bounded and off the async executor, including cancellation.
+            let token = cancel;
+            tokio::task::block_in_place(|| extract_verified_archive(&p, &dir, token))?;
+        }
         let receipt = Receipt {
             revision: pack.revision(), accepted: true, accepted_at: chrono::Utc::now().to_rfc3339(),
             provider: pack.provider.clone(), licence_url: pack.licence_url.clone(),
@@ -284,7 +375,7 @@ pub async fn model_download(app: tauri::AppHandle, id: String, request_id: Strin
         *active = Some(Active { id: id.clone(), request_id: request_id.clone(), cancelled: cancel.clone(), committed: false });
     }
     let _guard = DownloadGuard;
-    let root = root()?;
+    let root = pack_root(&pack)?;
     let destination = installed_dir(&root, &pack);
     if installed(&pack, &destination) { return Ok(()); }
     let client = reqwest::Client::builder().https_only(true)
@@ -305,6 +396,7 @@ pub async fn model_download(app: tauri::AppHandle, id: String, request_id: Strin
     }
     notify("Installed", total);
     if id == "selection" { crate::t_edit_select::models_installed(); }
+    if id == "ffmpeg" { crate::t_media_tools::installed(&app).await?; }
     Ok(())
 }
 
@@ -333,7 +425,7 @@ mod tests {
     fn example(url: String, content: &[u8]) -> Pack {
         Pack { id: "example".into(), label: "Example".into(), purpose: "Test".into(), provider: "Synthetic".into(),
             licence: "Test licence".into(), licence_url: "https://example.invalid/terms".into(), licence_text: "Test terms".into(),
-            restriction: String::new(), unavailable: String::new(), files: vec![ModelFile {
+            restriction: String::new(), unavailable: String::new(), archive: None, files: vec![ModelFile {
                 name: "model.onnx".into(), url, bytes: content.len() as u64, sha256: format!("{:x}", Sha256::digest(content)),
             }] }
     }
@@ -369,6 +461,107 @@ mod tests {
         assert!(pack("../outside").is_err());
         assert!(pack("people").unwrap().restriction.contains("Non-commercial research"));
         for p in catalogue().iter().filter(|p| p.unavailable.is_empty()) { p.consent(true, &p.revision()).unwrap(); }
+    }
+
+    #[test]
+    fn adding_media_tools_preserves_existing_model_consent_and_install_paths() {
+        for (id, revision) in [
+            ("search","0f2fb8e0d7306260fdc56a125e4077459ce1dcc762679fd2bfd724fad35bfc97"),
+            ("people","e9a8ae21d54841bf4ab090de37c7dccc1dcafd632dd06a19d382eba7ba2939bb"),
+            ("objects","6689f027c218342f8ab736e28416943a7d9ae5257134ba67cef37d4480b7784e"),
+            ("ocr","28906872fd9852f1c60c3fa8c48be1480e1ea0e3433b2b7473df264fc8e81ac7"),
+            ("selection","3d8b17b36ff4230c207a1461805094711d5a10f84c86bfde859495c42d098378"),
+        ] {
+            let p=pack(id).unwrap();
+            assert_eq!(p.revision(),revision,"{id}");
+            assert!(p.archive.is_none());
+            assert!(!serde_json::to_string(p).unwrap().contains("\"archive\""));
+        }
+    }
+
+    fn archived_example() -> (Pack, Vec<u8>) {
+        let mut output=zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let options=zip::write::SimpleFileOptions::default();
+        output.start_file("provider/bin/tool.exe", options).unwrap();
+        output.write_all(b"verified executable fixture").unwrap();
+        output.start_file("../not-extracted", options).unwrap();
+        output.write_all(b"unrelated archive entry").unwrap();
+        let bytes=output.finish().unwrap().into_inner();
+        let mut p=example("https://huggingface.co/example/model".into(),&bytes);
+        p.files[0].name="tools.zip".into();
+        p.archive=Some(Archive { files:vec![ArchiveMember {
+            path:"provider/bin/tool.exe".into(),name:"tool.exe".into(),bytes:27,
+            sha256:format!("{:x}",Sha256::digest(b"verified executable fixture")),
+        }] });
+        (p,bytes)
+    }
+
+    #[test]
+    fn archive_extracts_only_fixed_members_and_verifies_before_activation() {
+        let (mut p,bytes)=archived_example();
+        for bad in [false,true] {
+            let root=fixture();std::fs::write(root.join("tools.zip"),&bytes).unwrap();
+            if bad { p.archive.as_mut().unwrap().files[0].sha256="0".repeat(64); }
+            let result=extract_verified_archive(&p,&root,&AtomicBool::new(false));
+            assert_eq!(result.is_err(),bad);
+            assert!(!root.join("licence-receipt.json").exists());
+            assert!(!root.join("not-extracted").exists());
+            if !bad {
+                assert!(files_present(&p,&root));
+                assert!(!root.join("tools.zip").exists());
+                assert_eq!(std::fs::read(root.join("tool.exe")).unwrap(),b"verified executable fixture");
+            }
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn cancelled_or_missing_archive_member_cannot_activate() {
+        let (mut p,bytes)=archived_example();let root=fixture();
+        std::fs::write(root.join("tools.zip"),&bytes).unwrap();
+        assert!(extract_verified_archive(&p,&root,&AtomicBool::new(true)).is_err());
+        assert!(!root.join("tool.exe").exists());
+        p.archive.as_mut().unwrap().files[0].path="missing.exe".into();
+        assert!(extract_verified_archive(&p,&root,&AtomicBool::new(false)).is_err());
+        assert!(!installed(&p,&root));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tool_staging_has_a_receipt_and_discards_failed_extraction() {
+        for bad in [false,true] {
+            let (mut p,bytes)=archived_example();
+            let bytes: &'static [u8]=Box::leak(bytes.into_boxed_slice());
+            let (url,server)=server(bytes);p.files[0].url=url;
+            if bad { p.archive.as_mut().unwrap().files[0].sha256="0".repeat(64); }
+            let root=fixture();
+            let result=stage_pack(&root,&p,&reqwest::Client::new(),&AtomicBool::new(false),|_,_|{}).await;
+            if bad {
+                assert!(result.is_err());
+                assert_eq!(std::fs::read_dir(root.join(&p.id)).unwrap().count(),0);
+            } else {
+                let staged=result.unwrap();assert!(installed(&p,&staged));
+                assert!(!staged.join("tools.zip").exists());
+                assert!(staged.join("licence.txt").is_file());
+                assert!(!installed_dir(&root,&p).exists(),"staging is not activation");
+            }
+            server.join().unwrap();std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    #[ignore = "requires the isolated, publisher-checksummed LAP119_ARCHIVE fixture"]
+    fn pinned_publisher_archive_extracts_both_verified_tools() {
+        let path=std::env::var("LAP119_ARCHIVE").expect("explicit fixture path");
+        let p=pack("ffmpeg").unwrap();let root=fixture();
+        let source=std::fs::read(path).unwrap();
+        assert_eq!(source.len() as u64,p.files[0].bytes);
+        assert_eq!(format!("{:x}",Sha256::digest(&source)),p.files[0].sha256);
+        std::fs::write(root.join(&p.files[0].name),source).unwrap();
+        extract_verified_archive(p,&root,&AtomicBool::new(false)).unwrap();
+        assert!(files_present(p,&root));
+        assert!(!installed(p,&root),"extraction alone is not consent");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

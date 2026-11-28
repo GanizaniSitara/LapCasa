@@ -964,7 +964,9 @@ function handleStackedScroll() {
   const scroller = props.scroller;
   if (!list || !scroller || props.collapsed || !hasMorePersons.value) return;
   if (isUnnamedSectionCollapsed.value && unnamedPersons.value.length > 0) return;
-  if (list.getBoundingClientRect().bottom > scroller.getBoundingClientRect().bottom + 200) return;
+  const bottom = list.getBoundingClientRect().bottom;
+  const viewport = scroller.getBoundingClientRect();
+  if (bottom <= viewport.top || bottom > viewport.bottom + 200) return;
   void loadPersons(false);
 }
 let observedScroller: HTMLElement | null = null;
@@ -1145,11 +1147,14 @@ async function onResetFacesConfirm() {
 }
 
 async function checkFaceStats() {
+  if (uiStore.startupPresented === false) return;
   const stats = await getFaceStats();
   if (stats) {
     incompleteCount.value = stats.unprocessed;
   }
 }
+
+watch(() => uiStore.startupPresented, shown => { if (shown) void checkFaceStats(); });
 
 // Only refresh the active view. Inactive panel data is refreshed on re-entry.
 

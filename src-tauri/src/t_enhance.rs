@@ -15,6 +15,25 @@ use image::{DynamicImage, GenericImageView, ImageFormat};
 use std::io::Cursor;
 
 pub const PRESET_COUNT: u8 = 5;
+#[path = "t_lucky_noise.rs"]
+mod lucky_noise;
+
+pub(crate) fn render_lucky(img: &mut DynamicImage, preset: u8, denoise: bool) {
+    if preset != 1 || !denoise {
+        apply_auto_enhance_preset(img, preset);
+        return;
+    }
+    let (w,h) = (img.width() as usize,img.height() as usize);
+    match img {
+        DynamicImage::ImageRgb8(p) => lucky_noise::balanced(p.as_mut(),w,h,3),
+        DynamicImage::ImageRgba8(p) => lucky_noise::balanced(p.as_mut(),w,h,4),
+        _ => {
+            let mut p = img.to_rgba8();
+            lucky_noise::balanced(p.as_mut(),w,h,4);
+            *img = DynamicImage::ImageRgba8(p);
+        }
+    }
+}
 
 pub fn normalize_preset(preset: u8) -> u8 {
     if (1..=PRESET_COUNT).contains(&preset) {
@@ -402,9 +421,20 @@ pub fn get_file_auto_enhance_preset(file_id: i64) -> u8 {
 /// Always starts from the unedited base preview. No red-eye step: iAuto 2019 has none (its
 /// "+ RE" variant does), and it turned reddish skin near the eyes green (LAP-043).
 pub fn apply_auto_enhance_to_bytes_for_file(data: &[u8], file_id: Option<i64>) -> Result<Vec<u8>, String> {
+    let edits=file_id.and_then(file_edits);
+    let (preset,denoise)=lucky_settings(edits.as_deref().unwrap_or(""));
+    apply_auto_enhance_to_bytes_with_preset(data,preset,denoise)
+}
+
+pub(crate) fn lucky_settings(edits: &str) -> (u8,bool) {
+    let doc=serde_json::from_str::<serde_json::Value>(edits).unwrap_or_default();
+    (normalize_preset(doc["auto_enhance_preset"].as_u64().unwrap_or(1) as u8),
+     doc["lucky_denoise"].as_bool().unwrap_or(false))
+}
+
+pub(crate) fn apply_auto_enhance_to_bytes_with_preset(data: &[u8], preset: u8, denoise: bool) -> Result<Vec<u8>, String> {
     let mut img = image::load_from_memory(data).map_err(|e| e.to_string())?;
-    let preset = file_id.map(get_file_auto_enhance_preset).unwrap_or(1);
-    apply_auto_enhance_preset(&mut img, preset);
+    render_lucky(&mut img, preset, denoise);
     let mut out = Cursor::new(Vec::new());
     let format = image::guess_format(data).unwrap_or(ImageFormat::Jpeg);
     match img.write_to(&mut out, format) {
@@ -517,25 +547,14 @@ pub fn is_auto_enhance_active(edits_json: &str) -> bool {
     }
 }
 
-/// Queries SQLite to check if a file has `auto_enhance: true` in its `edits` column.
-pub fn is_file_auto_enhanced(file_id: i64) -> bool {
-    if file_id <= 0 {
-        return false;
-    }
-    let conn = match crate::t_sqlite::open_conn() {
-        Ok(c) => c,
-        Err(_) => return false,
-    };
-    let edits_str: Option<String> = conn
-        .query_row(
-            "SELECT edits FROM afiles WHERE id = ?1",
-            rusqlite::params![file_id],
-            |row| row.get(0),
-        )
-        .ok()
-        .flatten();
+/// Read one edit snapshot so preset selection and thumbnail rendering agree.
+pub(crate) fn file_edits(file_id: i64) -> Option<String> {
+    crate::t_sqlite::open_conn().ok()?.query_row("SELECT edits FROM afiles WHERE id = ?1",
+        [file_id], |row| row.get(0)).ok().flatten()
+}
 
-    edits_str.as_deref().map(is_auto_enhance_active).unwrap_or(false)
+pub fn is_file_auto_enhanced(file_id: i64) -> bool {
+    file_edits(file_id).as_deref().is_some_and(is_auto_enhance_active)
 }
 
 #[cfg(test)]

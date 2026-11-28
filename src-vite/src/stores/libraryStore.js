@@ -26,7 +26,6 @@ export const useLibraryStore = defineStore('libraryStore', {
     // Current library ID (for saving)
     _libraryId: null,
     _initialized: false,
-    libraries: [],
 
 
     // Per-library state
@@ -51,6 +50,8 @@ export const useLibraryStore = defineStore('libraryStore', {
       folderId: null,         // current folder id
       folderPath: '',         // current folder path
       selected: false,        // album is selected
+      position: null,         // last Folders viewport, independent of People/Search selection
+      collapsedFolderKeys: [], // sidebar branches; shared by Compact list and Folder tree
       activateTick: 0,        // increments on each album/folder click (even same target)
       counts: {},
     },
@@ -159,7 +160,6 @@ export const useLibraryStore = defineStore('libraryStore', {
         const appConfig = await getAppConfig();
         if (appConfig) {
           this._libraryId = appConfig.current_library_id;
-          this.libraries = appConfig.libraries || [];
           setThumbLibraryId(appConfig.current_library_id);
         }
 
@@ -205,15 +205,6 @@ export const useLibraryStore = defineStore('libraryStore', {
       this._initialized = false;
       this.$reset();              // Pinia built-in: restore every field to its initial value
       await this.init();          // re-read current library id + state from backend
-    },
-
-    async fetchLibraries() {
-      const appConfig = await getAppConfig();
-      if (appConfig) {
-        this.libraries = appConfig.libraries || [];
-        return this.libraries;
-      }
-      return [];
     },
 
     /**
@@ -283,14 +274,7 @@ export const useLibraryStore = defineStore('libraryStore', {
               albumQueue: this.index.albumQueue,
               pausedAlbumIds: this.index.pausedAlbumIds,
               albumName: this.index.albumName,
-              phase: this.index.phase,
-              discovered: this.index.discovered,
-              processed: this.index.processed,
-              searchReady: this.index.searchReady,
-              indexed: this.index.indexed,
-              total: this.index.total,
-              searchTotal: this.index.searchTotal,
-              failed: this.index.failed,
+
             },
               person: this.person,
             };

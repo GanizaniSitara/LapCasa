@@ -14,6 +14,8 @@ with sync_playwright() as playwright:
         headless=True, executable_path=os.environ['LAPCASA_TEST_BROWSER'])
     try:
         page = browser.new_page()
+        if 'reducedMotion' in payload:
+            page.emulate_media(reduced_motion=payload['reducedMotion'])
         page.set_content('<div id="app"></div>')
         page.add_script_tag(path=sys.argv[1])
         print(json.dumps(page.evaluate(payload['script'])))

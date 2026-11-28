@@ -24,6 +24,7 @@ pub mod t_cmds;
 pub mod t_collage;
 pub mod t_common;
 pub mod t_models;
+pub mod t_media_tools;
 pub mod t_maps;
 mod t_email;
 pub mod t_search;
@@ -58,6 +59,7 @@ pub mod t_picasa;
 pub mod t_protocol;
 pub mod t_similar;
 pub mod t_sqlite;
+mod t_startup;
 pub mod t_storage;
 pub mod t_thumb_cache;
 pub mod slabs;
@@ -133,11 +135,54 @@ fn wait_for_webview_processes(timeout: std::time::Duration) {
     }
 }
 
+#[cfg(any(windows, test))]
+fn missing_runtime_dll(error: &str) -> bool {
+    let error = error.to_ascii_lowercase();
+    (error.contains("dll") || error.contains("loadlibrary"))
+        && ["error 126", "os error 126", "0x8007007e", "module could not be found", "dll was not found"]
+            .iter().any(|marker| error.contains(marker))
+}
+
+#[cfg(windows)]
+fn has_vc_runtime() -> bool {
+    use std::os::windows::process::CommandExt;
+    let arch = if cfg!(target_arch = "aarch64") { "ARM64" } else { "X64" };
+    let key = format!(r"HKLM\SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\{arch}");
+    std::process::Command::new("reg.exe").args(["query", &key, "/v", "Installed"])
+        .creation_flags(0x08000000).output().is_ok_and(|out| out.status.success()
+            && String::from_utf8_lossy(&out.stdout).lines().any(|line| {
+                let mut fields = line.split_whitespace();
+                fields.next() == Some("Installed") && fields.next() == Some("REG_DWORD") && fields.next() == Some("0x1")
+            }))
+}
+
+#[test]
+fn missing_dll_diagnostic_excludes_model_and_gpu_failures() {
+    assert!(missing_runtime_dll("LoadLibrary failed with error 126"));
+    assert!(!missing_runtime_dll("invalid ONNX model"));
+    assert!(!missing_runtime_dll("CUDA out of memory"));
+    assert!(!missing_runtime_dll("LoadLibrary failed with error 193"));
+}
+
+
 /// The main function is the entry point for the Tauri application.
 #[tokio::main]
 pub async fn run() {
+    // Keep one addressable identifier for the crash log, Tauri paths and isolated QA profiles.
+    let identifier = std::hint::black_box(env!("LAPCASA_APP_IDENTIFIER"));
+    t_config::set_app_identifier(identifier);
+    t_startup::record("process_started");
     std::panic::set_hook(Box::new(|panic_info| {
-        eprintln!("Unhandled panic: {}", panic_info);
+        use std::io::Write;
+        let entry = format!("{} {panic_info}\n{}\n", chrono::Utc::now(), std::backtrace::Backtrace::force_capture());
+        if let Ok(dir) = t_config::get_app_data_dir() {
+            if std::fs::create_dir_all(&dir).is_ok() {
+                if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("crash.log")) {
+                    let _ = file.write_all(entry.as_bytes());
+                }
+            }
+        }
+        let _ = std::io::stderr().write_all(entry.as_bytes());
     }));
 
     let builder = tauri::Builder::default();
@@ -148,12 +193,9 @@ pub async fn run() {
         // saved window can expose it before an explicit visibility restore.
         .plugin(tauri_plugin_window_state::Builder::default()
             .skip_initial_state("main")
+            .with_denylist(&["startup"])
             .build()) // macOS: ~/Library/Application Support/{APP_NAME}/window-state.json
-        .plugin(tauri_plugin_shell::init())
-        .plugin(tauri_plugin_os::init())
-        .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_process::init())
         .manage(t_video::VideoManager::default())
         .manage(t_ai::AiState(std::sync::Mutex::new(t_ai::AiEngine::new())))
         .manage(t_face::FaceState(std::sync::Arc::new(
@@ -166,7 +208,7 @@ pub async fn run() {
             t_cmds::ImportState::default(),
         ))))
         .manage(t_face::FaceIndexCancellation(std::sync::Arc::new(
-            std::sync::Mutex::new(false),
+            std::sync::atomic::AtomicBool::new(false),
         )))
         .manage(t_face::FaceIndexingStatus(std::sync::Arc::new(
             std::sync::Mutex::new(false),
@@ -183,7 +225,9 @@ pub async fn run() {
         .manage(t_similar::SimilarState::default())
         .setup(|_app| {
             t_video::init_ffmpeg_path(&_app.handle());
-            t_config::set_app_identifier(&_app.config().identifier);
+            t_storage::catalogue::prepare_startup();
+            t_startup::record("webviews_created");
+            t_media_tools::init(&_app.handle());
             // Selection sessions load when the editor prepares a photo, not while Library opens.
             #[cfg(not(feature = "vm-rig"))]
             {
@@ -239,15 +283,26 @@ pub async fn run() {
 
             // Create the database on startup. The full page scan runs later so
             // it does not hold the window blank while the library opens.
-            if let Err(e) = t_sqlite::create_db_deferred_check() {
+            t_startup::record("database_opening");
+            let initialized = t_sqlite::create_db_deferred_check();
+            if let Err(ref e) = initialized {
                 eprintln!("Failed to initialize database: {}", e);
             }
+            t_startup::record("database_ready");
             {
                 let app_handle = _app.handle().clone();
                 std::thread::spawn(move || {
+                    // A slow opening must not compete with a full database scan.
+                    while !t_startup::is_finished() {
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                    }
                     std::thread::sleep(std::time::Duration::from_secs(15));
-                    if t_sqlite::verify_db_integrity() {
-                        let _ = app_handle.emit("database-corrupted", ());
+                    match t_sqlite::verify_db_integrity() {
+                        Some(true) => { let _ = app_handle.emit("database-corrupted", ()); }
+                        Some(false) if initialized.is_ok() => {
+                            if let Err(e) = t_storage::catalogue::cleanup_after_startup() { eprintln!("Recovery cleanup skipped: {e}"); }
+                        }
+                        _ => {}
                     }
                 });
             }
@@ -274,36 +329,15 @@ pub async fn run() {
                     return;
                 }
                 let ai_state = app_handle_bg.state::<t_ai::AiState>();
-                let mut ai_engine = ai_state.0.lock().unwrap();
+                let mut ai_engine = ai_state.0.lock().unwrap_or_else(|e| e.into_inner());
                 match ai_engine.load_models(&app_handle_bg) {
                     Ok(_) => println!("AI Engine started successfully"),
                     Err(e) => {
                         eprintln!("Failed to start AI Engine: {}", e);
-                        #[cfg(target_os = "windows")]
-                        {
-                            let arch_key = if cfg!(target_arch = "aarch64") {
-                                r"HKLM\SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\ARM64"
-                            } else {
-                                r"HKLM\SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\X64"
-                            };
-                            let result = std::process::Command::new("reg")
-                                .args(["query", arch_key, "/v", "Installed"])
-                                .stdout(std::process::Stdio::null())
-                                .status();
-                            let installed = result.is_ok() && result.unwrap().success();
-                            if !installed {
-                                let arch = if cfg!(target_arch = "aarch64") { "arm64" } else { "x64" };
-                                let url = format!("https://aka.ms/vs/17/release/vc_redist.{}.exe", arch);
-                                let _ = std::process::Command::new("powershell")
-                                    .args(["-NoProfile", "-Command", &format!(
-                                        r#"$wsh = New-Object -ComObject Wscript.Shell; $wsh.Popup('LapCasa requires the Microsoft Visual C++ Redistributable.`n`nA download page will open in your browser.`nPlease install it, then restart LapCasa.', 0, 'LapCasa - Missing Dependency', 0x30); Start-Process '{}'"#,
-                                        url
-                                    )])
-                                    .stdout(std::process::Stdio::null())
-                                    .stderr(std::process::Stdio::null())
-                                    .status();
-                                std::process::exit(1);
-                            }
+                        ai_engine.unload_models();
+                        #[cfg(windows)]
+                        if missing_runtime_dll(&e) && !has_vc_runtime() {
+                            crate::t_ai::set_runtime_notice(Some("Image search is unavailable. Install the Microsoft Visual C++ Redistributable for this computer and restart LapCasa.".into()));
                         }
                     }
                 }
@@ -327,6 +361,15 @@ pub async fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            if window.label() == "startup" {
+                if matches!(event, tauri::WindowEvent::CloseRequested { .. }) {
+                    // Closing startup cancels launch; normal handoff uses destroy().
+                    for (_, other) in window.app_handle().webview_windows() {
+                        let _ = other.destroy();
+                    }
+                }
+                return;
+            }
             if window.label() != "main" {
                 return;
             }
@@ -366,15 +409,21 @@ pub async fn run() {
             t_menu::handle_menu_event(app, event);
         })
         .invoke_handler(tauri::generate_handler![
+            t_startup::startup_library_loading,
+            t_startup::startup_finished,
             t_maps::local_map_info,
             t_maps::local_map_tile,
             t_models::model_packs,
             t_models::model_download,
             t_models::model_cancel,
+            t_models::media_tool_status,
+            t_media_tools::media_tool_notice,
+            t_media_tools::media_tool_dismiss,
             native_grid::native_grid_place,
             native_grid::native_grid_show,
             native_grid::native_grid_refresh,
             native_grid::native_grid_scroll_to,
+            native_grid::native_grid_select,
             native_grid::native_grid_scroll_ratio,
             native_grid::native_grid_marks,
             t_picasa::picasa_import_defaults,
@@ -395,12 +444,6 @@ pub async fn run() {
             t_cmds::is_using_custom_db_storage,
             t_cmds::change_db_storage_dir,
             t_cmds::reset_db_storage_dir,
-            t_cmds::add_library,
-            t_cmds::edit_library,
-            t_cmds::remove_library,
-            t_cmds::hide_library,
-            t_cmds::reorder_libraries,
-            t_cmds::switch_library,
             t_cmds::is_database_corrupted,
             t_cmds::get_library_info,
             t_cmds::save_library_state,
@@ -409,7 +452,6 @@ pub async fn run() {
             // album
             t_cmds::get_all_albums,
             t_cmds::get_all_album_folders,
-            t_cmds::generate_directory_thumbnails,
             t_cmds::get_album,
             t_cmds::check_album_accessibility,
             t_cmds::recount_album,
@@ -431,7 +473,6 @@ pub async fn run() {
             t_folder_rules::list_folder_tree,
             t_folder_rules::list_drives,
             t_folder_rules::add_album_root,
-            t_folder_rules::get_folder_modes,
             t_folder_rules::get_folder_rules,
             t_folder_rules::set_folder_rule,
             t_cmds::create_folder,
@@ -448,6 +489,8 @@ pub async fn run() {
             t_cmds::get_external_app_display_name,
             t_cmds::open_file_with_app,
             t_cmds::open_files_with_app,
+            t_cmds::choose_external_app,
+            t_cmds::forget_external_app,
             t_cmds::email_files_draft,
             t_cmds::adjust_files_taken_date,
             t_cmds::set_files_location,
@@ -461,8 +504,8 @@ pub async fn run() {
             t_cmds::get_query_count_and_sum,
             t_cmds::get_query_time_line,
             t_cmds::get_query_files,
-            t_cmds::search_files,
             t_cmds::search_plain_photos,
+            t_cmds::search_categories,
             t_cmds::cancel_plain_search,
             t_cmds::get_grouped_query_rows,
             t_cmds::get_folder_sections,
@@ -659,15 +702,18 @@ pub async fn run() {
             t_video::clear_video_cache,
             // backup / restore
             t_cmds::get_db_storage_info,
-            t_cmds::backup_databases,
+            t_cmds::backup_catalogue,
             t_cmds::parse_backup_file,
-            t_cmds::restore_databases,
+            t_cmds::restore_catalogue,
             // scheduler / cooperative yielding
             t_cmds::report_ui_interaction,
             t_cmds::set_ui_interaction_active,
-            t_cmds::is_ui_interacting,
         ])
-        .build(tauri::tauri_build_context!());
+        .build({
+            let mut context = tauri::tauri_build_context!();
+            context.config_mut().identifier = identifier.to_owned();
+            context
+        });
 
     match run_result {
         Ok(app) => {

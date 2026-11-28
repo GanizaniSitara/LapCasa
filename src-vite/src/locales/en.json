@@ -51,8 +51,8 @@
     "all_files": "All files",
     "on_this_day": "On this day",
     "review": "Review",
-    "database_corrupted": "This library's database is corrupted",
-    "database_corrupted_hint": "Please try switching to another library."
+    "database_corrupted": "Photo catalogue unavailable",
+    "database_corrupted_hint": "Your photo files have not been changed. Reconnect the catalogue drive, or use Settings > Advanced > Restore from backup."
   },
   "album": {
     "album_list": "Folders",
@@ -877,7 +877,7 @@
     },
     "remove_album": {
       "title": "Remove album",
-      "content": "The album '{album}' will be removed. This action will not delete the actual files.",
+      "content": "Remove {album} from LapCasa? Its photos will be hidden and scanning will stop. People, edits and other saved information are remembered. Files on disk are not deleted.",
       "ok": "Remove"
     },
     "rename_folder": {
@@ -1641,9 +1641,9 @@
       "change_success": "Library data has been moved successfully",
       "restore_default_success": "Library data has been moved back to the default location",
       "backup": "Backup",
-      "backup_title": "Backup libraries",
-      "backup_hint": "Save selected library databases to a ZIP backup file",
-      "backup_dialog_title": "Backup libraries",
+      "backup_title": "Back up catalogue",
+      "backup_hint": "Save your catalogue, including People and edits, to a ZIP backup. Photo files are not included.",
+      "backup_dialog_title": "Back up catalogue",
       "backup_select_hint": "Select libraries to include in the backup file:",
       "backup_estimated_size": "Estimated size: {size}",
       "backup_select_all": "Select all",
@@ -1651,7 +1651,7 @@
       "backup_success": "Backup saved to {path} ({size})",
       "restore": "Restore",
       "restore_title": "Restore from backup",
-      "restore_hint": "Restore libraries from a backup ZIP file",
+      "restore_hint": "Restore your catalogue from a ZIP backup file",
       "restore_dialog_title": "Restore from backup",
       "restore_select_file": "Select backup file",
       "restore_file_info": "Backup: {path}",

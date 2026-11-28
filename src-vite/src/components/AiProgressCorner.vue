@@ -25,7 +25,8 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { useUIStore } from '@/stores/uiStore';
 import { config } from '@/common/config';
 import { getAiProgress, setBackgroundProcessing } from '@/common/api';
 import { getLapUrl } from '@/common/utils';
@@ -40,14 +41,18 @@ type AiProgress = {
 };
 
 const progress = ref<AiProgress | null>(null);
+const uiStore = useUIStore();
 const left = computed(() => Math.max(progress.value?.objects_pending || 0, progress.value?.ocr_pending || 0));
 const visible = computed(() => !!progress.value?.enabled && left.value > 0);
 const previewSrc = computed(() => getLapUrl(progress.value?.file_id, false, config.settings.thumbnailSize));
 
 let timer: ReturnType<typeof setInterval> | undefined;
 async function poll() {
+  if (uiStore.startupPresented === false) return;
   progress.value = await getAiProgress();
 }
+
+watch(() => uiStore.startupPresented, shown => { if (shown) void poll(); });
 
 async function cancel() {
   config.settings.processLibraryInBackground = false;

@@ -58,7 +58,9 @@ explicitly to a provisioned Tauri build/bundle command for public packaging.
 Do not use the inherited portable packager's all-resources copy for a
 model-free release. A portable public archive must explicitly omit models,
 profiles, libraries, logs and private verification evidence, and include the
-runtime DLLs, FFmpeg and optional importer resources it actually needs.
+runtime DLLs and optional importer resources it actually needs. FFmpeg and
+ffprobe executables remain excluded; their optional consent-managed download
+is described in docs/optional-video-tools.txt.
 Review the archive manifest and test that exact model-free payload.
 
 Photo-description search uses English only. There is no multilingual model

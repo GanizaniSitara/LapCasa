@@ -1,14 +1,6 @@
 <template>
   
   <div class="w-screen h-screen flex flex-col overflow-hidden select-none bg-base-300 text-base-content/70">
-    <transition name="fade">
-      <div
-        v-if="isSwitchingLibrary"
-        class="absolute inset-0 z-60 bg-base-300/60 backdrop-blur-sm flex items-center justify-center"
-      >
-        <span class="loading loading-spinner loading-lg text-primary"></span>
-      </div>
-    </transition>
 
     <!-- Title Bar -->
     <TitleBar v-if="showDesktopTitleBar" titlebar="LapCasa" viewName="Home" :icon="iconLogo"/>
@@ -43,13 +35,13 @@
             :style="{ width: leftPanelWidth }"
           >
             <nav aria-label="Views" data-view-shortcuts="sidebar"
-              class="shrink-0 flex flex-wrap items-center gap-0.5 py-1 border-b border-base-content/10">
-              <TButton v-for="item in visibleButtons" :key="item.index"
+              class="shrink-0 flex flex-nowrap items-center gap-0.5 py-1 border-b border-base-content/10">
+              <TButton v-for="item in visibleButtons" :key="item.index" class="shrink-0"
                 buttonSize="small" :icon="item.icon" text=""
                 :tooltip="(item as any).tooltip || item.text" tooltipPlacement="bottom"
                 :selected="isRailSelected(item.index)" :disabled="item.disabled"
                 @click="clickSidebar(item.index)" />
-              <TButton :class="showDebugBadge ? 'text-warning' : ''" buttonSize="small"
+              <TButton class="shrink-0" :class="showDebugBadge ? 'text-warning' : ''" buttonSize="small"
                 :icon="IconSettings" text="" :tooltip="$t('sidebar.settings')" tooltipPlacement="bottom"
                 @click="clickSettings" />
             </nav>
@@ -62,11 +54,9 @@
             >
               <!-- Albums / People / Folders: one scrolling column of those three sections -->
               <LeftPaneStack v-if="databaseCorrupted === false && isStackedPane" ref="panelRef"
-                :key="libraryVersion"
                 @section-in-view="stackSectionInView = $event"
               />
               <component v-else-if="databaseCorrupted === false" ref="panelRef"
-                :key="libraryVersion"
                 :is="activeSidebarButton.component"
                 :titlebar="activeSidebarButton.text"
                 v-bind="activeSidebarButton.props || {}"
@@ -114,11 +104,11 @@
           <h2 class="text-lg font-medium">{{ $t('library.database_corrupted') }}</h2>
           <p class="text-sm text-base-content/60">{{ $t('library.database_corrupted_hint') }}</p>
         </div>
-        <Content v-else-if="databaseCorrupted === false" ref="contentRef" :key="libraryVersion" :titlebar="activeSidebarButton.text" :libraryEmpty="libraryEmpty" @edit-requested="inlineEditor = $event"/>
+        <Content v-else-if="databaseCorrupted === false" ref="contentRef" :titlebar="activeSidebarButton.text" :libraryEmpty="libraryEmpty" @edit-requested="inlineEditor = $event"/>
       </div>
       </div>
       <ImageEditor v-if="inlineEditor" class="absolute inset-0 z-30" embedded
-        :initial-file="inlineEditor.file" :folder-query="inlineEditor.folderQuery" @back="inlineEditor = null" />
+        :initial-file="inlineEditor.file" :folder-query="inlineEditor.folderQuery" :search-results="inlineEditor.searchResults" @back="inlineEditor = null" />
     </div>
 
     <!-- logo -->
@@ -126,7 +116,6 @@
       <span>{{ appName }}</span>
     </div>
 
-    <!-- Manage Libraries Dialog -->
 
   </div>
 
@@ -145,7 +134,6 @@ import { isWin, isMac, isLinux, SCALE_VALUES, isEditableTarget } from '@/common/
 import { matchesShortcut, ShortcutPlatform } from '@/common/shortcuts';
 import { SIDEBAR } from '@/common/constants';
 import { settingsWindowGeometry } from '@/common/settingsWindow';
-import { getAppConfig, switchLibrary, cancelIndexing, cancelFaceIndex } from '@/common/api';
 
 // vue components
 import Library from '@/components/Library.vue';
@@ -179,8 +167,6 @@ import {
   IconFolderCog
 } from '@/common/icons';
 
-const isSwitchingLibrary = ref(false);
-const libraryVersion = ref(0);
 const libraryEmpty = ref(false);
 // Mount library components only after the startup corruption check has completed.
 const databaseCorrupted = ref<boolean | null>(null);
@@ -197,6 +183,7 @@ const checkLibraryEmpty = async () => {
   }
   if (databaseCorrupted.value) {
     libraryEmpty.value = false;
+    uiStore.startupContentReady = true;
     // Note: do NOT force showPanel here — it writes the persisted config.leftPanel.show and would
     // leave the panel expanded after switching back to a healthy library. The library menu is kept
     // reachable while corrupt via `v-if="leftPanelMounted || databaseCorrupted"` in the template.
@@ -276,20 +263,6 @@ watch(showPanel, async (expanded) => {
   }, LEFT_PANEL_ANIMATION_MS);
 });
 
-// Library state
-interface Library {
-  id: string;
-  name: string;
-  created_at: number;
-  hidden: boolean;
-}
-
-interface AppConfig {
-  current_library_id: string;
-  libraries: Library[];
-}
-
-const appConfig = ref<AppConfig | null>(null);
 const showDesktopTitleBar = isWin || isLinux;
 
 /// Splitter for resizing the left pane
@@ -301,8 +274,6 @@ const showDebugBadge = import.meta.env.DEV;
 let unlistenOpenPreferences: (() => void) | null = null;
 let unlistenOpenAcceleration: (() => void) | null = null;
 let unlistenOpenAbout: (() => void) | null = null;
-let unlistenLibrariesConfirmed: (() => void) | null = null;
-let unlistenLibrariesUpdated: (() => void) | null = null;
 let unlistenAlbumsRefreshed: (() => void) | null = null;
 let unlistenDatabaseCorrupted: (() => void) | null = null;
 let unlistenAddAlbumRequested: (() => void) | null = null;
@@ -337,7 +308,7 @@ const isStackedPane = computed(() =>
 );
 
 const leftPanelWidth = computed(() =>
-  `${(Number(config.leftPanel.width || 260) / 16).toFixed(2)}rem`
+  `${(Math.max(268, Number(config.leftPanel.width || 268)) / 16).toFixed(2)}rem`
 );
 
 // Rail order follows the stacked pane: Albums, People, Folders, then the other panels.
@@ -360,9 +331,6 @@ const isRailSelected = (index: number) =>
     : config.main.sidebarIndex === index;
 
 
-watch(() => config.libraryChangedVersion, async () => {
-  appConfig.value = await getAppConfig();
-});
 
 onMounted(async () => {
   // Start the library check first: it gates mounting the grid, and each awaited
@@ -377,14 +345,6 @@ onMounted(async () => {
   });
   unlistenOpenAbout = await listen('app-open-about', () => {
     void clickSettings(7);
-  });
-
-  appConfig.value = await getAppConfig();
-  unlistenLibrariesUpdated = await listen('libraries-settings-updated', onManageLibrariesUpdated);
-  unlistenLibrariesConfirmed = await listen('libraries-settings-confirmed', async (event: any) => {
-    if (event.payload?.backendSwitched) await onManageLibrariesOk(true);
-    else if (event.payload?.id && event.payload.id !== appConfig.value?.current_library_id) await doSwitchLibrary(event.payload.id);
-    else await onManageLibrariesUpdated();
   });
 
   // The full integrity check runs after startup; it reports here if it fails.
@@ -463,8 +423,6 @@ onBeforeUnmount(() => {
   unlistenOpenAcceleration = null;
   unlistenOpenAbout?.();
   unlistenOpenAbout = null;
-  unlistenLibrariesConfirmed?.();
-  unlistenLibrariesUpdated?.();
   unlistenAlbumsRefreshed?.();
   unlistenAlbumsRefreshed = null;
   unlistenDatabaseCorrupted?.();
@@ -521,71 +479,6 @@ function handleHomeKeyDown(event: KeyboardEvent) {
   showPanel.value = !showPanel.value;
 }
 
-const doSwitchLibrary = async (libraryId: string) => {
-  try {
-    isSwitchingLibrary.value = true;
-    databaseCorrupted.value = null;
-
-    // Save current library state before switching (preserves the indexing queue)
-    await libConfig.save();
-
-    // Prevent auto-save during shutdown of the current library's background work.
-    libConfig._initialized = false;
-
-    // Cancel any running indexing before switching
-    if (libConfig.index.status > 0 && libConfig.index.albumQueue.length > 0) {
-      const queueCopy = [...libConfig.index.albumQueue];
-      for (const albumId of queueCopy) {
-        await cancelIndexing(albumId);
-      }
-    }
-    
-    // Cancel face indexing if running
-    await cancelFaceIndex();
-    
-    await switchLibrary(libraryId);
-
-    // Reload library state in-place (no page reload)
-    await libConfig.reload();
-    appConfig.value = await getAppConfig();
-    libraryVersion.value++;
-    // Settle the corruption/empty state before notifying, so `library-switched` listeners see a
-    // resolved databaseCorrupted (matches onManageLibrariesOk's ordering).
-    await checkLibraryEmpty();
-    await emit('library-switched');
-  } catch (error) {
-    libConfig._initialized = true;
-    console.error('Failed to switch library:', error);
-    // Still settle state after a failed switch so the UI reflects the current library.
-    await checkLibraryEmpty();
-  } finally {
-    isSwitchingLibrary.value = false;
-  }
-};
-
-const onManageLibrariesOk = async (forceReload = false) => {
-  const oldLibId = appConfig.value?.current_library_id;
-  appConfig.value = await getAppConfig();
-
-  if (forceReload || (oldLibId && appConfig.value?.current_library_id !== oldLibId)) {
-    isSwitchingLibrary.value = true;
-    databaseCorrupted.value = null;
-    try {
-      // The backend has already switched; reload in-place.
-      await libConfig.reload();
-      libraryVersion.value++;
-      await checkLibraryEmpty();
-      await emit('library-switched');
-    } finally {
-      isSwitchingLibrary.value = false;
-    }
-  }
-};
-
-const onManageLibrariesUpdated = async () => {
-  appConfig.value = await getAppConfig();
-};
-
 // click sidebar
 function clickSidebar(index: number) {
   // While the library is corrupt the panel <component> is unmounted; ignore navigation so we don't
@@ -641,7 +534,7 @@ function handleMouseMove(event: MouseEvent) {
     const pointerX = event.clientX;
     const maxLeftPaneWidth = window.innerWidth / 2;
     const scale = Number(config.settings.scale || 1);
-    config.leftPanel.width = Math.round(Math.max(160, Math.min(pointerX, maxLeftPaneWidth)) / scale) - 5;
+    config.leftPanel.width = Math.max(268, Math.round(Math.min(pointerX, maxLeftPaneWidth) / scale) - 5);
   }
 }
 

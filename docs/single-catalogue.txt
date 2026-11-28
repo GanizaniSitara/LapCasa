@@ -1,0 +1,55 @@
+LAP-122 — one Picasa-style photo catalogue
+
+Owner direction, 18 November 2026: one catalogue, with disk-folder inclusion
+controlled by Folder Manager. Implementation approval: "Implement the plan."
+The approved single-catalogue proposal removes Settings > Libraries and its
+management dialog; simplifies Backup/Restore; moves unused-thumbnail cleanup
+to the existing Advanced thumbnail-cache section; and makes folder exclusion
+retain People and edits. Main browsing/editor geometry is unchanged.
+
+Existing installations retain their active catalogue ID, database location,
+photo/People IDs, cached thumbnails, folder modes and saved folder position.
+The old libraries[] configuration is retained as a compatibility envelope;
+it is not a selectable application feature. Other registered legacy catalogues
+remain untouched and are listed in legacy-catalogues-preserved.json alongside
+app-config.json. No automatic catalogue merger or re-import runs.
+
+Folder Manager Remove from LapCasa stores an exclusion rule for roots as well
+as subfolders. Files, faces, People identities, ignored/rejected decisions,
+recipes, tags, ratings and album memberships remain in the same database.
+An excluded root's scan/watcher stops; inclusion queues a new scan through the
+existing queue. Changing folder-display mode does not change inclusion.
+
+backup_catalogue(destPath) takes a committed SQLite snapshot, including WAL
+pages, and exports one catalogue in the existing ZIP format. Photo/video files
+are not included. parse_backup_file retains old archive compatibility.
+restore_catalogue(backupPath, entryName) validates and stages exactly one
+catalogue; it never creates a second catalogue. The dialog requests confirmation
+and says to close/reopen LapCasa. Work performed before closing is included in
+the safety snapshot at the next start. There is no automatic host app launch.
+
+Startup applies the prepared restore before database pools/caches open. It
+retains a safety database/config and rollback journal in catalogue-restores/,
+preserves old caches, and uses same-volume rename pairs even with custom database
+storage. A failed/interrupted apply rolls back before opening photos. Restored
+catalogue state is mapped to the existing ID; current app privacy settings,
+model consent and storage location are not imported from the backup. Thumbnail
+caches cannot be reused against different restored photo IDs. Damaged current
+database bytes are preserved before recovering from a valid backup.
+
+An unavailable established catalogue shows recovery instead of silently making
+an empty replacement. Fresh profiles create one default catalogue automatically.
+CLI --db maintenance remains available; normal GUI/CLI commands resolve the
+same existing catalogue. Search remains read-only.
+
+Verification
+- catalogue.test.mjs: production backup cancellation/target, restore source
+  choice and failure, root/child exclusion, changed component compilation.
+- Native catalogue tests: committed WAL backup, identity/privacy/legacy
+  preservation, invalid backups, damaged-current recovery, rollback and restart
+  after interruption. Folder-rule tests retain People links and edits.
+- Full existing frontend/navigation/startup/People and compiled Windows gates
+  remain required. No unrelated visual baseline or performance limit changes.
+- Picasa reference round trip uses disposable guest photos/profile only.
+  Reference findings and exact candidate receipts belong in the LAP-122 record;
+  documentation/source tests alone are not a compiled runtime pass.

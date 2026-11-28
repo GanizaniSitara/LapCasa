@@ -23,30 +23,19 @@ pub use crate::slabs::SlabCache;
 static SLAB_INSTANCE: Mutex<Option<Arc<SlabCache>>> = Mutex::new(None);
 
 pub fn get_slab_cache() -> Option<Arc<SlabCache>> {
-    if CLOSING.load(std::sync::atomic::Ordering::Acquire) {
-        return None;
-    }
     let mut guard = SLAB_INSTANCE.lock().ok()?;
-    if let Some(slab) = guard.as_ref() {
-        return Some(Arc::clone(slab));
-    }
-    let app_dir = crate::t_config::get_app_data_dir().ok()?;
-    let slab_dir = app_dir.join("slabs");
-    let cache = match SlabCache::open(&slab_dir) {
-        Ok(c) => Arc::new(c),
-        Err(e) => {
-            eprintln!("Failed to open slab cache at {}: {}", slab_dir.display(), e);
-            return None;
-        }
-    };
+    if CLOSING.load(std::sync::atomic::Ordering::Acquire) { return None; }
+    if let Some(cache) = guard.as_ref() { return Some(Arc::clone(cache)); }
+    let cache = crate::t_config::get_app_data_dir()
+        .and_then(|dir| SlabCache::open(dir.join("slabs")))
+        .inspect_err(|error| eprintln!("Failed to open slab cache: {error}")).ok()?;
+    let cache = Arc::new(cache);
     *guard = Some(Arc::clone(&cache));
     Some(cache)
 }
 
 pub fn set_slab_cache_for_testing(cache: Option<Arc<SlabCache>>) {
-    if let Ok(mut guard) = SLAB_INSTANCE.lock() {
-        *guard = cache;
-    }
+    if let Ok(mut guard) = SLAB_INSTANCE.lock() { *guard = cache; }
 }
 
 pub fn migrate_redb_to_slabs() -> Result<usize, String> {

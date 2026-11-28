@@ -2,6 +2,20 @@
   "app": {
     "windows": [
       {
+        "label": "startup",
+        "title": "LapCasa — starting",
+        "url": "startup.html",
+        "width": 360,
+        "height": 180,
+        "center": true,
+        "resizable": false,
+        "maximizable": false,
+        "minimizable": false,
+        "decorations": false,
+        "visible": true,
+        "dragDropEnabled": false
+      },
+      {
         "title": "LapCasa",
         "minWidth": 800,
         "minHeight": 600,
@@ -18,7 +32,6 @@
       "minimumSystemVersion": "11.0"
     },
     "resources": {
-      "resources/ffmpeg/*": "ffmpeg",
       "infoplist/de.lproj/*": "de.lproj",
       "infoplist/en.lproj/*": "en.lproj",
       "infoplist/es.lproj/*": "es.lproj",

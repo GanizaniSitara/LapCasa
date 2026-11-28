@@ -10,6 +10,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn main() {
+    let (config, _) = tauri_codegen::get_config(Path::new("tauri.conf.json"))
+        .expect("read the Tauri application identifier");
+    println!("cargo:rustc-env=LAPCASA_APP_IDENTIFIER={}", config.identifier);
     write_build_info();
     build_libraw();
     build_libheif();

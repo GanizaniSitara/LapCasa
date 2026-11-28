@@ -19,7 +19,9 @@ Its binary distribution terms are distinct from its source-code licence.
 ONNX Runtime 1.22.0: third-party/licenses/runtime/onnxruntime-1.22.0/.
 FFmpeg/ffprobe are NOT included in the public binary package. Existing build
 reference notices for Gyan8.1 remain in third-party/licenses/runtime/FFmpeg-8.1/.
-Optional tools must be obtained separately under their provider terms; see
+Optional Windows x64 tools download directly from Gyan Doshi after licence review;
+the pinned 8.1.2 archive and both extracted executables are verified. The publisher's
+GPL licence text and a consent receipt are stored with the tools. See
 docs/optional-video-tools.txt. No FFmpeg corresponding-source completeness
 claim is made for those reference materials.
 
