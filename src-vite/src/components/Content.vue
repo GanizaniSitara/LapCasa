@@ -5509,6 +5509,10 @@ function handleItemAction(payload: { action: string, index: number }) {
 
   const { action, index } = payload;
   if (index >= 0) selectedItemIndex.value = index; // Panel actions have no thumbnail index.
+  if (action === 'open-photo-folder') {
+    openPhotoFolder(fileList.value[index]);
+    return;
+  }
 
   if (action === 'exclude-person' || action === 'confirm-person') {
     void handlePersonTileAction(action, index);
@@ -10297,6 +10301,13 @@ function handleNavigatePerson(payload: { personId: number; personName: string })
   void enterPersonTempView(Number(payload?.personId || 0), payload?.personName || '');
 }
 
+function openPhotoFolder(file: any) {
+  if (!file?.album_id || !file.file_path) return;
+  pendingFocusedFileId = file.id;
+  enterAlbumPreviewMode(file);
+  void restoreFocusedFileAfterListRefresh();
+}
+
 function enterAlbumPreviewMode(file: any, targetFolderPath?: string) {
   if (!file.album_id) return;
   const folderPath = targetFolderPath || getFolderPath(file.file_path);
@@ -13475,6 +13486,7 @@ function stopDragging() {
 }
 
 defineExpose({
+  openPhotoFolder,
   focusContent: activateContentPane,
   refreshCenteredGridLayout,
 });

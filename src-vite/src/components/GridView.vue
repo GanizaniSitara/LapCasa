@@ -102,6 +102,7 @@
           :is-active="getFileIndex(item, index) === selectedItemIndex"
           :select-mode="selectMode"
           :query-source="querySource"
+          @folder-caption-height="height => tallestFolderCaption = Math.max(tallestFolderCaption, height)"
           :dedup-status="dedupStatuses[Number(getFileItem(item).id)]"
           :grid-size="isVerticalFilmstrip ? Math.max(1, itemWidth - 20) : gridSize"
           :filmstrip="isFilmstripView"
@@ -537,7 +538,10 @@ const itemWidth = computed(() => {
 
 const cardLabelHeight = computed(() => config.settings.grid.showLabels === false ? 0 :
   ((config.settings.grid.labelPrimary > 0 ? 20 : 0) + (config.settings.grid.labelSecondary > 0 ? 16 : 0)) * Number(config.settings.scale || 1));
-const photoItemHeight = computed(() => props.gridSize * 3 / 4 + 20 + cardLabelHeight.value);
+const tallestFolderCaption = ref(0);
+watch(() => [props.gridSize, props.querySource, config.settings.scale], () => { tallestFolderCaption.value = 0; });
+const searchFolderHeight = computed(() => config.settings.grid.showFolderPaths && props.querySource === 'search' && !isFilmstripView.value ? Math.max(32, tallestFolderCaption.value) : 0);
+const photoItemHeight = computed(() => props.gridSize * 3 / 4 + 20 + cardLabelHeight.value + searchFolderHeight.value);
 
 const itemHeight = computed(() => {
   const { style } = config.settings.grid;
@@ -545,7 +549,7 @@ const itemHeight = computed(() => {
   if (isFilmstripView.value) return itemWidth.value;
   
   if (style === 0) {
-    let labelHeight = cardLabelHeight.value;
+    let labelHeight = cardLabelHeight.value + searchFolderHeight.value;
     if (props.peopleView || personFaces.controlsRow || personFaces.ignoredMode) labelHeight += 28 * Number(config.settings.scale || 1); // Picasa suggestion tick / x row
     
     const height = props.gridColumns > 0 && config.settings.grid.personFaces !== false

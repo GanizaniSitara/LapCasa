@@ -108,7 +108,8 @@
       </div>
       </div>
       <ImageEditor v-if="inlineEditor" class="absolute inset-0 z-30" embedded
-        :initial-file="inlineEditor.file" :folder-query="inlineEditor.folderQuery" :search-results="inlineEditor.searchResults" @back="inlineEditor = null" />
+        :initial-file="inlineEditor.file" :folder-query="inlineEditor.folderQuery" :search-results="inlineEditor.searchResults"
+        @back="inlineEditor = null" @open-folder="openEditorFolder" />
     </div>
 
     <!-- logo -->
@@ -210,6 +211,10 @@ const uiStore = useUIStore();
 const panelRef = ref<any>(null);
 const contentRef = ref<any>(null);
 const inlineEditor = ref<any>(null);
+function openEditorFolder(file: any) {
+  inlineEditor.value = null;
+  contentRef.value?.openPhotoFolder(file);
+}
 const leftPanelRootRef = ref<HTMLElement | null>(null);
 const showPanel = computed({
   get: () => config.leftPanel.show,

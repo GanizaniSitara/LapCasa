@@ -187,6 +187,10 @@
               </div>
               <input type="checkbox" class="toggle toggle-primary toggle-sm" v-model="config.settings.grid.showLabels" @change="configStore.setGridShowLabels(config.settings.grid.showLabels)" />
             </div>
+            <label class="flex items-center justify-between px-1 text-sm">
+              <span>Show folder paths in Search and Detail</span>
+              <input type="checkbox" class="toggle toggle-primary toggle-sm" v-model="config.settings.grid.showFolderPaths" @change="emit('settings-showFolderPaths-changed', config.settings.grid.showFolderPaths)" />
+            </label>
             <div class="flex items-center justify-between px-1 rounded-box hover:bg-base-100/10 transition-colors duration-200">
               <div class="flex flex-col gap-0.5 text-sm leading-5">
                 <div>{{ $t('settings.grid.show_thumbnail_badges') }}</div>
@@ -904,7 +908,7 @@ const settingSectionsCatalog = [
   { id: 'browse-sort', tab: 1, title: 'Sorting', keywords: ['sort', 'folder sort', 'calendar sort', 'category sort', 'order', 'date', 'name', 'ascending', 'descending'] },
 
   // Tab 2: Grid
-  { id: 'grid-view', tab: 2, title: 'Grid View & Cards', keywords: ['grid', 'style', 'scaling', 'thumbnail corners', 'labels', 'badges', 'primary label', 'secondary label', 'photo cards'] },
+  { id: 'grid-view', tab: 2, title: 'Grid View & Cards', keywords: ['grid', 'style', 'scaling', 'thumbnail corners', 'labels', 'badges', 'primary label', 'secondary label', 'photo cards', 'show folder paths', 'search and detail'] },
   { id: 'grid-filmstrip', tab: 2, title: 'Filmstrip View', keywords: ['filmstrip', 'preview position', 'bottom', 'right'] },
   { id: 'grid-map', tab: 2, title: 'Map View', keywords: ['map', 'marker size', 'gps', 'location'] },
 

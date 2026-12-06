@@ -150,6 +150,7 @@ export const useConfigStore = defineStore('configStore', {
         scaling: 0,              // 0: Fit Entire Image (Picasa), 1: Crop to Fill, 2: Stretch to Fill
         scalingPicasaDefault: false, // main.js sets it once the Picasa whole-picture default was applied to saved settings
         thumbnailCorners: 0,     // 0: Follow theme, 1: Square
+        showFolderPaths: true,
         showLabels: true,        // show saved primary/secondary thumbnail captions
         personFaces: true,       // person view: crop thumbnails to the face (false: whole pictures)
         nativeGrid: true,        // LAP-062: People/Folders drawn by the native grid window (Windows)
