@@ -152,7 +152,9 @@ test('Auto Contrast and Auto Color survive Fill Light draft and recipe flush',as
     'isFlippedX','isFlippedY','brightness','contrast','saturation','hue','blur','selectedFilter','historyError','effectPreviewSrc']
     .map(name=>[name,ref(name==='activeTool'?'':0)]));
   refs.imageReady.value=true;
+  const decodedImage = {}, imageRef = ref(decodedImage), heldImage = ref(null), recipePreviewGeneration = ref(0);
   const bindings={ref,computed,watch,nextTick,...steps,...refs,fileInfo,initialDisplayRotate:ref(0),
+    imageRef, heldImage, recipePreviewGeneration,
     containerRef:ref({getBoundingClientRect:()=>({left:0,top:0,width:800,height:600})}),containerPadding:0,
     crop:ref({left:0,top:0,width:0,height:0}),resizeOutput:ref({hasResize:false,width:80,height:60}),
     newFileName:ref('input'),config:{settings:{},imageEditor:{quality:0}},
@@ -181,11 +183,13 @@ test('Auto Contrast and Auto Color survive Fill Light draft and recipe flush',as
   const draft=source.slice(source.indexOf('const TONE_KEYS ='),source.indexOf('// Where the Retouch areas'));
   const recipeWatch=source.slice(source.indexOf('watch([rotate, isFlippedX'),source.indexOf('</script>'));
   try {
-    const api=scope.run(()=>evaluate(`let autoPresetRequestId=0,editorUnmounted=false,baseSignature='';
+    const api=scope.run(()=>evaluate(`let autoPresetRequestId=0,editorUnmounted=false,baseSignature='',heldElement=null;
       ${names.map(declaration).join('\n')};${draft};${recipeWatch};
       return {selectPicasaTool,picasaTools,paintFillDraft:()=>fillDraft.request(),flushRecipeSteps};`,bindings));
     for(const tool of ['Auto Contrast','Auto Color']){
       await api.selectPicasaTool(tool);await nextTick();
+      assert.equal(heldImage.value,true);
+      assert.equal(recipePreviewGeneration.value,tool==='Auto Contrast'?1:2);
       const expected=tool==='Auto Contrast'?{autoContrast:automatic.autoContrast}:automatic;
       for(const [key,value] of Object.entries(expected))assert.deepEqual(api.picasaTools.value[key],value);
       api.picasaTools.value.fillLight+=20;await nextTick();api.paintFillDraft();

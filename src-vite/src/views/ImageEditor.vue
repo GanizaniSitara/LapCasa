@@ -155,7 +155,7 @@
               <img
                 v-show="imageReady && !(showDiffPreview && canShowDiffPreview)"
                 ref="imageRef"
-                :key="fileInfo.id"
+                :key="fileInfo.id + ':' + recipePreviewGeneration"
                 crossorigin="anonymous"
                 :src="displayImageSrc || undefined"
                 :style="imageStyle"
@@ -971,6 +971,7 @@ watch(imageReady, ready => { if (!ready) histogramReady.value = false; }, { flus
 // The picture shown while the next filmstrip photo loads (see template).
 const heldImage = ref<true | null>(null);
 const heldHostRef = ref<HTMLElement | null>(null);
+const recipePreviewGeneration = ref(0);
 let heldElement: HTMLImageElement | null = null;
 watch(heldHostRef, host => {
   if (!host || !heldElement) return;
@@ -2019,8 +2020,10 @@ const onImageLoad = async () => {
   }
 
   // Decode before showing, and drop the held picture a frame later, so the swap has no blank frame.
-  try { await imageRef.value?.decode?.(); } catch { /* shown as soon as it loads */ }
-  if (editorUnmounted || loadingId !== initEditImageLoadingId.value) return;
+  const image = imageRef.value;
+  if (!image) return;
+  try { await image.decode(); } catch { return; }
+  if (editorUnmounted || loadingId !== initEditImageLoadingId.value || image !== imageRef.value) return;
   enableTransition.value = true;
   imageReady.value = true;
   isProcessing.value = false;
@@ -3392,6 +3395,12 @@ async function flushRecipeSteps() {
 
 async function restoreEditorControls() {
   restoringHistory = true;
+  // Retain the decoded DOM image while the replacement recipe preview loads.
+  if (imageReady.value && imageRef.value) {
+    heldElement = imageRef.value;
+    heldImage.value = true;
+  }
+  recipePreviewGeneration.value++;
   activeTool.value = '';
   ++autoPresetRequestId;
   uiStore.clearActiveAdjustments();
@@ -3494,11 +3503,13 @@ async function selectPicasaTool(tool:string) {
   } else if (tool==='Redeye') {
     redEye.value=true;picasaTools.value.lastStep='Redeye';
   } else if (tool==='Auto Contrast' || tool==='Auto Color') {
+    const fileId = Number(fileInfo.value.id);
     await flushRecipeSteps();
-    const result = await invoke<{failed:any[]}>('batch_edit_images', {fileIds:[Number(fileInfo.value.id)],
+    const result = await invoke<{failed:any[]}>('batch_edit_images', {fileIds:[fileId],
       op:tool==='Auto Contrast' ? 'auto_contrast' : 'auto_color'});
     if (result.failed.length) { historyError.value=result.failed[0].error; return; }
-    const updated = await getFileInfo(Number(fileInfo.value.id));
+    const updated = await getFileInfo(fileId);
+    if (editorUnmounted || Number(fileInfo.value.id) !== fileId) return;
     fileInfo.value.edits = updated.edits;
     await restoreEditorControls();
     sendToParent({type:'recipe-step',recipeSaved:true,sourceFileId:Number(fileInfo.value.id),filePath:fileInfo.value.file_path});
