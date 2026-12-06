@@ -164,6 +164,9 @@ if (isMainWindow) {
   listen('settings-mapMarkerSize-changed', (event) => {
     config.setMapMarkerSize(event.payload)
   })
+  listen('settings-showFolderPaths-changed', (event) => {
+    config.settings.grid.showFolderPaths = event.payload
+  })
   listen('settings-gridStyle-changed', (event) => {
     config.setGridStyle(event.payload)
   })

@@ -1,7 +1,7 @@
 <template>
   <div
     :class="[
-      'border-2 border-transparent flex flex-col items-center cursor-pointer group',
+      'relative border-2 border-transparent flex flex-col items-center cursor-pointer group',
       isActive || isSelected ? 'rounded-none' : thumbnailCornerClass,
       'transition-none',
       filmstrip || config.settings.grid.style === 0 ? 'p-1 w-fit h-fit' : 'w-full h-full',
@@ -296,10 +296,17 @@
       </span>
     </div>
 
+    <div v-if="config.settings.grid.showFolderPaths && querySource === 'search' && !filmstrip && file.file_path" ref="folderCaption"
+      class="text-center leading-4"
+      :class="config.settings.grid.style === 0 ? 'shrink-0' : 'absolute inset-x-0 bottom-0 bg-base-100/95'"
+      :style="config.settings.grid.style === 0 ? { width: gridSize + 'px' } : undefined">
+      <PhotoFolderLink :file-path="file.file_path" @open="$emit('action', 'open-photo-folder')" />
+    </div>
   </div>
 </template>
 
 <script setup lang="ts">
+import PhotoFolderLink from '@/components/PhotoFolderLink.vue';
 import { computed, nextTick, ref, watch, toRef, onBeforeMount, onBeforeUnmount, type CSSProperties, type Component } from 'vue';
 import { decodedSearchThumbnail, rememberSearchThumbnail, searchThumbnailSource } from '@/common/searchThumbnails';
 import { useI18n } from 'vue-i18n';
@@ -366,6 +373,7 @@ const props = defineProps({
 });
 
 const emit = defineEmits([
+    'folder-caption-height',
     'clicked',
     'dblclicked',
     'select-toggled',
@@ -384,6 +392,13 @@ const previewVideoRef = ref<HTMLVideoElement | null>(null);
 const containerWidth = ref(0);
 const containerHeight = ref(0);
 let resizeObserver: ResizeObserver | null = null;
+const folderCaption = ref<HTMLElement | null>(null);
+watch(folderCaption, (element, _, cleanup) => {
+  if (!element) return;
+  const observer = new ResizeObserver(([entry]) => emit('folder-caption-height', Math.ceil(entry.contentRect.height)));
+  observer.observe(element);
+  cleanup(() => observer.disconnect());
+});
 let previewTimer: ReturnType<typeof setTimeout> | null = null;
 let animatedImagePreviewTimer: ReturnType<typeof setTimeout> | null = null;
 const showVideoPreview = ref(false);

@@ -3,8 +3,11 @@
   <div ref="editorRoot" tabindex="-1" class="flex flex-col overflow-hidden outline-none bg-base-300 text-base-content/70 [contain:strict]"
     :class="embedded ? 'w-full h-full' : 'w-screen h-screen'"
     :data-inline-editor="embedded ? true : undefined" :data-file-id="fileInfo?.id">
-    <div v-if="embedded" class="h-9 shrink-0 flex items-center gap-2 px-3">
-      <span class="truncate">{{ fileInfo?.name }}</span>
+    <div v-if="embedded" class="min-h-9 shrink-0 flex items-center gap-2 px-3 py-1">
+      <div class="min-w-0 flex flex-col items-start">
+        <span>{{ fileInfo?.name }}</span>
+        <PhotoFolderLink v-if="config.settings.grid.showFolderPaths" :file-path="fileInfo?.file_path" @open="emit('open-folder', fileInfo)" />
+      </div>
       <div v-if="searchResults" class="flex shrink-0 gap-1" role="group" aria-label="Navigate photos in">
         <button class="btn btn-xs" :aria-pressed="folderFiles === searchPhotos" :class="{ 'btn-active': folderFiles === searchPhotos }" @click="changeNavigationScope('search')">Search results</button>
         <button class="btn btn-xs" :aria-pressed="folderFiles !== searchPhotos" :class="{ 'btn-active': folderFiles !== searchPhotos }" @click="changeNavigationScope('album')">Album</button>
@@ -628,6 +631,7 @@
 </template>
 
 <script setup lang="ts">
+import PhotoFolderLink from '@/components/PhotoFolderLink.vue';
 import { ref, computed, onMounted, onUnmounted, nextTick, watch, type CSSProperties } from 'vue';
 import { useRouter } from 'vue-router';
 import { useUIStore } from '@/stores/uiStore';
@@ -681,7 +685,7 @@ import {
 
 const props = withDefaults(defineProps<{ embedded?: boolean; initialFile?: any; folderQuery?: any; searchResults?: any[] }>(), { embedded: false });
 const exportDialog = ref<HTMLDialogElement | null>(null);
-const emit = defineEmits(['back']);
+const emit = defineEmits(['back', 'open-folder']);
 const router = useRouter();
 const fileInfo = ref<any>(props.initialFile ? { ...props.initialFile } : null);
 const comparisonMode = ref<'single' | 'photos' | 'original'>('single');
