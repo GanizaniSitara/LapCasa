@@ -37,7 +37,7 @@
       "wix": {
         "fragmentPaths": ["wix/webview2.wxs"],
         "componentGroupRefs": ["LapCasaWebView2Prerequisite"],
-        "version": "0.5.3",
+        "version": "0.5.4",
         "upgradeCode": "D56B4FDB-8123-5A06-BB58-10FF8999675F",
         "language": "en-US",
         "enableElevatedUpdateTask": false
